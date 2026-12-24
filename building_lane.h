@@ -102,6 +102,9 @@ struct LaneSample
     // first level, and the first after time it was not seen, is only where counting starts.
     bool hasLevel;
     double level;
+    // Keys for matching fresh transactions to a held recipe. Never dereferenced.
+    const void* product;
+    const void* fuel;
 };
 
 enum LaneOutcome
@@ -202,6 +205,9 @@ BuildingLane* LaneCreate(const TsmHost* host, const LaneSpec* spec);
 // Simulation thread. One Begin, any number of the others, one End, on every dispatch.
 void LaneBeginDispatch(BuildingLane* lane, const LaneDispatchContext* context);
 bool LaneOpen(const BuildingLane* lane);
+// Only between dispatch begin and observation. Refresh any per-tick values in
+// place and pass back to LaneObserve; NULL means a full sample is required.
+LaneSample* LaneHeldSample(BuildingLane* lane, void* building, int type);
 void LaneObserve(BuildingLane* lane, void* building, LaneOutcome outcome, const LaneSample* sample);
 // `building` is of a type that is not this lane's.
 void LaneObserveOther(BuildingLane* lane, void* building);

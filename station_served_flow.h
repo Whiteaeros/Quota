@@ -8,7 +8,9 @@
 
 struct TsmHost;
 
-// The sim-thread walk uses the validated 0xA317E8/0xA317F0 vehicle registry.
+// The sim thread discovers passenger candidates in the 0xA317E8/0xA317F0
+// registry every 32 ticks and on registry, day or context changes. It checks
+// the candidates' live registry slots and polls them on EVERY tick.
 // For each consist, resolve its parent's (or its own) current route stop, then
 // +0x528 as a fallback. Only a type-1 passenger station qualifies. No phase
 // gate: alightings happen in phases 0 and 2 as well as during loading.
@@ -26,7 +28,7 @@ struct StationServedFlowConfig
     unsigned long registryEndRva;      // 0xA317F0 -> Vehicle** end
     unsigned vehicleSize;              // 0x1C30 (guarded read span)
     unsigned countCap;                 // bail closed if (end-begin)/8 exceeds this
-    unsigned reportEveryTicks;         // SERVEDFLOW validation-log throttle (walk is every tick)
+    unsigned reportEveryTicks;         // SERVEDFLOW validation-log throttle (poll is every tick)
     unsigned parentOffset;             // Vehicle + 0x398 (consist parent; null = root)
     unsigned stationOffset;            // Vehicle + 0x528 (fallback current-stop station)
     unsigned buildingTypeDescOffset;   // Building + 0x318 -> typeDesc
@@ -96,12 +98,12 @@ struct StationServedFlowConfig
 bool StationServedFlowInit(const TsmHost* host, const StationServedFlowConfig* config);
 
 // Sim-thread only. Call EVERY tick from the dispatcher post-hook AFTER
-// StationHistoryEndDispatch. Not throttled (deltas need per-tick sampling); only
-// the SERVEDFLOW validation log is throttled. Self-guarded by its own SEH: a
-// bad game read is local. Only an unexpected collector fault disables the lane.
-void StationServedFlowObserve(long long tick);
+// StationHistoryEndDispatch. Midnight refreshes discovery, not the per-vehicle
+// baselines: a boarding can straddle midnight. A bad game read is local; only
+// an unexpected collector fault disables the lane.
+void StationServedFlowObserve(long long tick, int dayOfYear = -1);
 
-// Drop the per-vehicle tracking table (e.g. a save/generation seam). The tick
+// Drop the watchlist and per-vehicle tracking table (e.g. a save/generation seam). The tick
 // continuity guard already prevents cross-seam deltas, so this is belt-and-braces.
 void StationServedFlowReset(void);
 

@@ -111,22 +111,22 @@ bool RailOfficeRow(const HistoryPersistenceRow* row)
 
 const LaneSpec kSpecs[PANEL_FAMILIES] = {
     { "power", "power", "P", "__power_lineage_", "POWRLINE1\n", "POWROWN1\n", "POWRID1",
-      64, POWER_METRICS, kPowerMetrics, IsPower, PowerRow },
+      128, POWER_METRICS, kPowerMetrics, IsPower, PowerRow },
     { "services", "services", "V", "__services_lineage_", "SERVLINE1\n", "SERVOWN1\n", "SERVID1",
-      256, SERVICE_METRICS, kServiceMetrics, IsService, ServiceRow },
+      1024, SERVICE_METRICS, kServiceMetrics, IsService, ServiceRow },
     { "farms", "farms", "A", "__farms_lineage_", "FARMLINE1\n", "FARMOWN1\n", "FARMID1",
-      64, FARM_METRICS, kFarmMetrics, IsFarm, FarmRow },
+      128, FARM_METRICS, kFarmMetrics, IsFarm, FarmRow },
     { "distribution", "distribution", "D", "__distribution_lineage_", "DISTLINE1\n", "DISTOWN1\n", "DISTID2",
-      128, OFFICE_METRICS, kOfficeMetrics, IsOffice, OfficeRow },
+      PANEL_ROAD_OFFICES, OFFICE_METRICS, kOfficeMetrics, IsOffice, OfficeRow },
     { "trash", "trash", "G", "__trash_lineage_", "TRSHLINE1\n", "TRSHOWN1\n", "TRSHID2",
-      256, STAND_METRICS, kStandMetrics, IsStand, StandRow, STAND_GENERATED, STAND_COLLECTED },
+      1024, STAND_METRICS, kStandMetrics, IsStand, StandRow, STAND_GENERATED, STAND_COLLECTED },
     { "technical", "technical", "K", "__technical_lineage_", "TECHLINE1\n", "TECHOWN1\n", "TECHID2",
-      128, TECH_METRICS, kTechnicalMetrics, IsTechnical, TechnicalRow },
+      PANEL_TECHNICAL_OFFICES, TECH_METRICS, kTechnicalMetrics, IsTechnical, TechnicalRow },
     { "construction", "construction", "C", "__construction_lineage_", "CONSLINE1\n", "CONSOWN1\n", "CONSID2",
-      128, CONSTRUCTION_METRICS, kConstructionMetrics, IsConstruction, ConstructionRow },
+      256, CONSTRUCTION_METRICS, kConstructionMetrics, IsConstruction, ConstructionRow },
     // An office records the same whether it sends trucks or trains.
     { "rail_office", "rail_office", "R", "__rail_office_lineage_", "RDO_LINE1\n", "RDO_OWN1\n", "RDO_ID2",
-      128, OFFICE_METRICS, kOfficeMetrics, IsRailOffice, RailOfficeRow },
+      PANEL_RAIL_OFFICES, OFFICE_METRICS, kOfficeMetrics, IsRailOffice, RailOfficeRow },
 };
 
 template <typename T> const T& At(const void* object, size_t offset)
@@ -291,6 +291,27 @@ bool FindInRecipe(const void* typeDesc, size_t offset, const void** found, Accep
     return true;
 }
 
+// A held recipe is only a pair of resource keys. Never reuse a previous
+// tick's amounts, including a measured zero when this tick was unknown.
+void ReadTransactions(LaneSample* sample, const PanelTransactions* transactions)
+{
+    const void* electricity = sample->product;
+    const void* fuel = sample->fuel;
+    sample->values[POWER_ELECTRICITY].measured = sample->values[POWER_FUEL].measured = false;
+    if (transactions && transactions->known && g_weight > 0.0)
+    {
+        double made = 0.0, burned = 0.0;
+        for (int i = 0; i < transactions->count; ++i)
+        {
+            if (transactions->items[i].resource == electricity) made += transactions->items[i].produced;
+            if (fuel && transactions->items[i].resource == fuel) burned += transactions->items[i].consumed;
+        }
+        Measure(sample, POWER_ELECTRICITY, made / g_weight);
+        // Power out of nothing means the fuel went by unseen. That is not a measured zero.
+        if (fuel && (burned > 0.0 || !(made > 0.0))) Measure(sample, POWER_FUEL, burned / g_weight);
+    }
+}
+
 LaneOutcome ReadPower(const void* building, const void* typeDesc, LaneSample* sample,
                       const PanelTransactions* transactions)
 {
@@ -308,18 +329,9 @@ LaneOutcome ReadPower(const void* building, const void* typeDesc, LaneSample* sa
     // in stock goes by that name, so nothing is claimed about its fuel.
     if (fuel && ResourceIs(fuel, "waste")) fuel = NULL;
 
-    if (transactions && transactions->known && g_weight > 0.0)
-    {
-        double made = 0.0, burned = 0.0;
-        for (int i = 0; i < transactions->count; ++i)
-        {
-            if (transactions->items[i].resource == electricity) made += transactions->items[i].produced;
-            if (fuel && transactions->items[i].resource == fuel) burned += transactions->items[i].consumed;
-        }
-        Measure(sample, POWER_ELECTRICITY, made / g_weight);
-        // Power out of nothing means the fuel went by unseen. That is not a measured zero.
-        if (fuel && (burned > 0.0 || !(made > 0.0))) Measure(sample, POWER_FUEL, burned / g_weight);
-    }
+    sample->product = electricity;
+    sample->fuel = fuel;
+    ReadTransactions(sample, transactions);
     if (!ReadStaff(building, typeDesc, true, sample, POWER_STAFF, POWER_ENGINEERS)) return LANE_UNREADABLE;
     const double factor = At<float>(building, g_config.factorOffset);
     if (!FiniteNonnegative(factor)) return LANE_UNREADABLE;
@@ -552,12 +564,14 @@ struct StuckFrame
     char epoch[LANE_EPOCH_CAPACITY];
     long long loadState;
     int count;
-    StatsHistoryIndex<3 * 128> index;
-    StuckOffice offices[3 * 128]; // capacities of the road, rail and technical lanes
+    static constexpr int limit = PANEL_ROAD_OFFICES + PANEL_RAIL_OFFICES + PANEL_TECHNICAL_OFFICES;
+    StatsHistoryIndex<limit> index;
+    StuckOffice offices[limit];
 };
 StuckFrame g_stuckFrames[2];
 StuckFrame* g_writing = &g_stuckFrames[0];
 StuckFrame* g_published = &g_stuckFrames[1];
+bool g_sameLoad; // simulation thread, between BeginDispatch and PublishStuck
 SRWLOCK g_stuckLock = SRWLOCK_INIT;
 bool (*g_stuckLoad)(long long*);
 const void* g_seenVehicles[PANEL_STUCK_LIMIT]; // for just this office on the simulation thread
@@ -565,6 +579,22 @@ const void* g_seenVehicles[PANEL_STUCK_LIMIT]; // for just this office on the si
 StuckOffice* NextOffice()
 {
     return g_writing->count < (int)_countof(g_writing->offices) ? &g_writing->offices[g_writing->count] : NULL;
+}
+
+// The simulation thread cannot swap frames until the end of this dispatch.
+// Carry only populated tooltip rows, not a whole 8 KB office per skipped tick.
+void HoldOffice(StuckOffice* office, void* building, int family)
+{
+    int i = g_published->index.find(building);
+    if (i < 0 || !g_sameLoad) return;
+    const StuckOffice& last = g_published->offices[i];
+    if (last.family != family) return;
+    office->count = last.count;
+    office->emptyCount = last.emptyCount;
+    office->sourcesHadStock = last.sourcesHadStock;
+    memcpy(office->vehicles, last.vehicles, last.count * sizeof(last.vehicles[0]));
+    memcpy(office->typeName, last.typeName, last.count * sizeof(last.typeName[0]));
+    memcpy(office->empty, last.empty, last.emptyCount * sizeof(last.empty[0]));
 }
 
 void SharedRunways()
@@ -575,12 +605,12 @@ void SharedRunways()
     result.count = 0;
     if (!g_writing->loadState) return;
     // A pause takes no heat samples. Keep the estimate from this same load.
-    if (g_weight == 0.0 && g_published->loadState == g_writing->loadState &&
-        !strncmp(g_published->epoch, g_writing->epoch, sizeof(g_writing->epoch)))
+    if (g_weight == 0.0 && g_sameLoad)
     {
         result = g_published->fuel;
         return;
     }
+    Remember(); // also keep a lone plant; a second may be built on its off-tick
     if (!(_finite(g_weight) && g_weight > 0.0) || walk.count < 2) return;
     // Heat supplied its rates when publishing. Power days are available after LaneEndDispatch.
     BuildingLane* power = PanelFamilyLane(PANEL_FAMILY_POWER);
@@ -643,6 +673,7 @@ void PublishStuck(bool complete)
     if (complete) SharedRunways();
     else
     {
+        ConnectedStock::held.index.clear();
         if (g_writing->fuel.count) g_writing->fuel.index.clear();
         if (g_writing->count) g_writing->index.clear();
         g_writing->fuel.count = g_writing->count = 0;
@@ -1418,6 +1449,9 @@ void PanelFamiliesBeginDispatch(const LaneDispatchContext* context)
     g_writing->count = 0;
     g_writing->loadState = context->contextSettled ? context->loadState : 0;
     memcpy(g_writing->epoch, context->epoch, sizeof(g_writing->epoch));
+    g_sameLoad = g_writing->loadState && g_writing->loadState == g_published->loadState &&
+                 !strncmp(g_writing->epoch, g_published->epoch, sizeof(g_writing->epoch));
+    if (!g_sameLoad) ConnectedStock::held.index.clear();
     g_weight = context->elapsedWeight;
     for (int family = 0; family < PANEL_FAMILIES; ++family)
         LaneBeginDispatch(PanelFamilyLane(family), context);
@@ -1428,8 +1462,10 @@ __declspec(noinline) void PanelFamiliesObserve(void* building, void* typeDescrip
 {
     g_fleetOffice = NULL;
     const int mine = PanelFamilyOfType(type);
-    for (int family = 0; family < PANEL_FAMILIES; ++family)
-        if (family != mine) LaneObserveOther(PanelFamilyLane(family), building);
+    // The dispatcher always samples new, reused or reclassified addresses.
+    if (StatsSampleDue())
+        for (int family = 0; family < PANEL_FAMILIES; ++family)
+            if (family != mine) LaneObserveOther(PanelFamilyLane(family), building);
     BuildingLane* lane = PanelFamilyLane(mine);
     if (!LaneOpen(lane)) return;
     StuckOffice* office = mine == PANEL_FAMILY_DISTRIBUTION || mine == PANEL_FAMILY_RAIL_OFFICE ||
@@ -1439,12 +1475,25 @@ __declspec(noinline) void PanelFamiliesObserve(void* building, void* typeDescrip
         office->count = office->emptyCount = 0;
         office->sourcesHadStock = false;
     }
-    LaneSample& sample = g_sample; // simulation thread only
-    LaneOutcome outcome;
-    __try { outcome = ReadBuilding(building, typeDescriptor, type, &sample, transactions); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { outcome = LANE_UNREADABLE; }
-    LaneObserve(lane, building, outcome, &sample);
-    if (g_shareFleet && outcome == LANE_SAMPLED &&
+    LaneSample* sample = StatsSampleDue() ? NULL : LaneHeldSample(lane, building, type);
+    LaneOutcome outcome = LANE_SAMPLED;
+    if (sample)
+    {
+        if (mine == PANEL_FAMILY_POWER)
+        {
+            ReadTransactions(sample, transactions);
+            ConnectedStock::Replay(building);
+        }
+        if (office) HoldOffice(office, building, mine);
+    }
+    else
+    {
+        sample = &g_sample; // simulation thread only
+        __try { outcome = ReadBuilding(building, typeDescriptor, type, sample, transactions); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { outcome = LANE_UNREADABLE; }
+    }
+    LaneObserve(lane, building, outcome, sample);
+    if (g_shareFleet && sample == &g_sample && outcome == LANE_SAMPLED &&
         (mine == PANEL_FAMILY_DISTRIBUTION || mine == PANEL_FAMILY_RAIL_OFFICE))
     {
         g_fleetOffice = building;

@@ -173,7 +173,7 @@ Entry* Stock(House* house, int slot, int good, float amount)
 
 // unreadable: 1 not even its type, 2 its type is known, 3 a hole in the list where it stood
 struct Actor { House* house; const PanelTransactions* transactions; int unreadable; };
-Actor g_actors[400];
+Actor g_actors[LANE_MAX_BUILDINGS + 4];
 int g_actorCount;
 char g_folder[64] = "Town", g_epoch[64] = "E1";
 long long g_load = 2;
@@ -2049,10 +2049,11 @@ void Gaps()
 void OverCap()
 {
     static Type type;
-    static House houses[260];
+    constexpr int cap = 1024;
+    static House houses[cap + 4];
     NewTown("Crowd");
     InitType(&type, "kino", PF_KINO, 5, 0);
-    for (int i = 0; i < 260; ++i)
+    for (int i = 0; i < cap + 4; ++i)
     {
         Place(&houses[i], &type, 10.0f + i);
         Staff(&houses[i], 5, 0); Visitors(&houses[i], i % 50, 50);
@@ -2061,9 +2062,9 @@ void OverCap()
     Open(START);
     Days(START, START + 2);
     int tracked = 0, right = 0;
-    for (int i = 0; i < 260; ++i)
+    for (int i = 0; i < cap + 4; ++i)
         if (View(&houses[i])) { ++tracked; right += Is(DayOf(&houses[i], START + 1), SERVICE_SERVED, i % 50, 50); }
-    Check("past_the_cap_only_the_extra_ones_go_without", tracked == 256 && right == 256 && !View(&houses[259]));
+    Check("past_the_cap_only_the_extra_ones_go_without", tracked == cap && right == cap && !View(&houses[cap + 3]));
 }
 
 // --- files -------------------------------------------------------------------------------------
@@ -4245,12 +4246,13 @@ int main(int argc, char** argv)
         ConstructionValues();
         ConstructionLife();
         Gaps();
+        // Measure heap growth before the 1,024-shop test fragments Wine's heap.
+        IdsRunOut();
         OverCap();
         Reload();
         StandReload();
         SuspendedOnLoad();
         FirstTickOfTheDay();
-        IdsRunOut();
         Hook();
         Unsettled();
         Seasons();

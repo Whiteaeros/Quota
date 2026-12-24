@@ -31,14 +31,27 @@ inline LONG64 StatsPerfNow()
     QueryPerformanceCounter(&counter);
     return counter.QuadPart;
 }
+// Per-phase timing is a diagnostic build option, not part of normal sampling.
+inline LONG64 StatsPhaseStart()
+{
+#if STATS_PERF_DETAIL
+    return StatsPerfNow();
+#else
+    return 0;
+#endif
+}
 inline void StatsPerfFinish(StatsPhase phase, LONG64 start)
 {
+#if STATS_PERF_DETAIL
     StatsPerfTickData.phase[phase] += StatsPerfNow() - start;
+#else
+    (void)phase; (void)start;
+#endif
 }
 template<class Operation>
 inline void StatsPerfMeasure(StatsPhase phase, Operation run)
 {
-    LONG64 start = StatsPerfNow();
+    LONG64 start = StatsPhaseStart();
     run();
     StatsPerfFinish(phase, start);
 }

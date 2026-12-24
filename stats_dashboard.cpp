@@ -60,6 +60,7 @@
 #define DB_BUTTONS          8
 #define DB_KEY_ESCAPE       0x01
 #define DB_REFRESH_MS       1500
+#define DB_BUSY_RETRY_MS    500
 #define DB_SIGHT_MS         250 // without a frame for longer, the window is not on the screen
 #define DB_ROWS             2048
 #define DB_COLUMNS          7
@@ -342,8 +343,10 @@ struct Table
 {
     long long loadState; // whose rows these are; 0 when there are none
     int tab, filter;
-    int count;
+    int count, critical;
     int dropped; // rows there was no place for
+    void* focus; // last selection looked up in these rows
+    const Row* selected;
     // Of the container stands of the republic.
     double generated, collected; // t per workday
     int stands, measured, overflowing;
@@ -353,8 +356,7 @@ struct Table
 };
 Table g_tables[2];
 int g_shown;            // which of the two is on the screen
-int g_builtTab;
-ULONGLONG g_builtAt;
+ULONGLONG g_builtAt, g_retryAt;
 bool g_dirty = true;
 DashboardContext g_context; // of the rows, the hits, the focus and the drill-down; load state 0 while there is none
 bool g_settled;
@@ -406,10 +408,13 @@ struct Building
 {
     void* building;
     StatsTextId type;
-    wchar_t name[128];
+    // Borrowed from this one snapshot until its rows have been added. Don't
+    // resolve live names for every healthy building on the Alerts tab.
+    const char *definition, *id, *product;
     int year, day; // of its newest day in the window, or -1
     int days;      // of its days in the window
     Trend trend;
+    mutable const Row* labels; // first row from this snapshot, if any
 };
 
 Table* g_build;
@@ -606,13 +611,23 @@ Row* AddRow(const Building* of)
     row->building = of->building;
     row->type = of->type;
     row->trend = of->trend;
-    if (g_town && g_town(of->building, row->town, 128)) row->town[127] = 0;
-    else row->town[0] = 0;
+    // Several alerts can share one building and town lookup.
+    if (of->labels)
+    {
+        memcpy(row->name, of->labels->name, sizeof(row->name));
+        memcpy(row->town, of->labels->town, sizeof(row->town));
+    }
+    else
+    {
+        Name(of->building, of->definition, of->id, row->name, of->product);
+        if (g_town && g_town(of->building, row->town, 128)) row->town[127] = 0;
+        else row->town[0] = 0;
+        of->labels = row;
+    }
     if (of->type == STATS_TEXT_DASH_TYPE_OFFICE) row->vehicleFamily = PANEL_FAMILY_DISTRIBUTION;
     if (of->type == STATS_TEXT_DASH_TYPE_RAIL_OFFICE) row->vehicleFamily = PANEL_FAMILY_RAIL_OFFICE;
     if (of->type == STATS_TEXT_DASH_TYPE_TECHNICAL) row->vehicleFamily = PANEL_FAMILY_TECHNICAL;
-    memcpy(row->name, of->name, sizeof(row->name));
-    _snwprintf_s(g_line, 512, _TRUNCATE, L"%ls - %ls", of->name, StatsText(of->type));
+    _snwprintf_s(g_line, 512, _TRUNCATE, L"%ls - %ls", row->name, StatsText(of->type));
     Line(row, g_line);
     if (of->days > 0)
     {
@@ -636,6 +651,7 @@ void Alert(const Building* of, bool critical, double weight, const wchar_t* prob
     if (g_filter[g_tab] && g_filter[g_tab] != (critical ? 1 : 2)) return;
     Row* row = AddRow(of);
     if (!row) return;
+    if (critical) ++g_build->critical;
     if (!(weight > 0.0)) weight = 0.0;
     if (weight > 1.0) weight = 1.0;
     row->weight = (float)((critical ? 2.0 : 1.0) + weight * 0.99);
@@ -683,8 +699,7 @@ double Share(const Mean& mean) { return mean.days && mean.capacity > 0.0 ? mean.
 
 Building LaneOf(StatsTextId type)
 {
-    Building of = { g_lane.building, type, {}, -1, -1, 0 };
-    Name(of.building, g_lane.definition, g_lane.displayId, of.name);
+    Building of = { g_lane.building, type, g_lane.definition, g_lane.displayId, NULL, -1, -1, 0 };
     for (int i = 0; i < g_lane.dayCount; ++i)
         if (Recent(g_lane.days[i].year, g_lane.days[i].day))
         {
@@ -964,7 +979,7 @@ void Production(const Building& of, Row* row, const char* key, int unit, const V
     {
         if (product.top[i].name[0] && product.top[i].made >= volume.sum[2]) continue;
         for (int j = 2; j > i; --j) product.top[j] = product.top[j - 1];
-        wcscpy_s(product.top[i].name, 128, of.name);
+        Name(of.building, of.definition, of.id, product.top[i].name, of.product);
         product.top[i].made = volume.sum[2];
         break;
     }
@@ -1067,9 +1082,15 @@ Row* CivicRow(const Building* of, const wchar_t* in, double inKey, const wchar_t
 
 void AddStand()
 {
+    const LaneValue *full = Latest(STAND_FULL), *some = Latest(STAND_SOME_FULL);
+    const float all = full ? full->quantity : -1.0f, any = some ? some->quantity : all;
+    const DashboardLevels& trash = g_config.alerts.trashFullPct;
+    const float worst = any > all ? any : all;
+    const bool overflows = AtLeastPct(worst, trash.warn);
+    const bool critical = AtLeastPct(worst, trash.crit);
+    if (g_tab == DASHBOARD_TAB_ALERTS && !overflows) return;
     Building of = LaneOf(STATS_TEXT_DASH_TYPE_STAND);
     g_build->trash.label = of.trend.label = STATS_TEXT_DASH_TREND_WASTE;
-    const LaneValue *full = Latest(STAND_FULL), *some = Latest(STAND_SOME_FULL), *stored = Latest(STAND_STORED);
     // Days that have both, so that the two sums are of the same time. A day with a gap has neither.
     double made = 0.0, taken = 0.0;
     int days = 0;
@@ -1093,19 +1114,15 @@ void AddStand()
         g_build->collected += taken;
         ++g_build->measured;
     }
-    const float all = full ? full->quantity : -1.0f, any = some ? some->quantity : all;
-    const DashboardLevels& trash = g_config.alerts.trashFullPct;
-    const float worst = any > all ? any : all;
-    const bool overflows = AtLeastPct(worst, trash.warn);
-    const bool critical = AtLeastPct(worst, trash.crit);
     if (overflows) ++g_build->overflowing;
     wchar_t problem[160], in[DB_CELL] = {}, away[DB_CELL] = {}, state[DB_CELL];
-    if (overflows)
+    if (g_tab == DASHBOARD_TAB_ALERTS)
     {
         const bool every = AtLeastPct(all, trash.at(critical));
         Alert(&of, critical, worst,
               ALERT_TEXT(every ? STATS_TEXT_DASH_ALERT_FULL : STATS_TEXT_DASH_ALERT_SOME_FULL, Percent(every ? all : any)),
               STATS_TEXT_DASH_ADVICE_FULL, STATS_TEXT_DASH_WHY_TIME, Number(trash.at(critical), 0));
+        return;
     }
     if (days)
     {
@@ -1115,6 +1132,7 @@ void AddStand()
     Row* row = CivicRow(&of, in, made, away, taken);
     if (!row) return;
     if (days) Line(row, STATS_TEXT_DASH_LINE_TRASH, Number(made), Number(taken));
+    const LaneValue* stored = Latest(STAND_STORED);
     const double fill = Share(stored);
     if (fill >= 0.0)
     {
@@ -1141,9 +1159,14 @@ void AddService()
     {
         const Mean empty = MeanOf(SERVICE_EMPTY + good);
         if (!empty.days || !(empty.quantity > 0.0)) continue;
-        const size_t used = wcslen(list);
-        _snwprintf_s(list + used, 160 - used, _TRUNCATE, L"%ls%ls %ls%%", used ? L", " : L"", StatsText(kGoods[good]),
-                     Percent(empty.quantity).text);
+        if (g_tab == DASHBOARD_TAB_CIVIC)
+        {
+            const size_t used = wcslen(list);
+            _snwprintf_s(list + used, 160 - used, _TRUNCATE, L"%ls%ls %ls%%", used ? L", " : L"", StatsText(kGoods[good]),
+                         Percent(empty.quantity).text);
+            if (empty.quantity > gone) { gone = empty.quantity; worst = good; }
+            continue;
+        }
         if (AtLeastPct(empty.quantity, shelf.warn))
         {
             const bool critical = AtLeastPct(empty.quantity, shelf.crit);
@@ -1151,17 +1174,17 @@ void AddService()
                   ALERT_TEXT(STATS_TEXT_DASH_ALERT_SOLD_OUT, StatsText(kGoods[good]), Percent(empty.quantity)),
                   STATS_TEXT_DASH_ADVICE_SOLD_OUT, STATS_TEXT_DASH_WHY_TIME, Number(shelf.at(critical), 0));
         }
-        if (empty.quantity > gone) { gone = empty.quantity; worst = good; }
     }
     const bool crowded = waiting.days && waiting.quantity >= t.queuePeople.warn &&
                          waiting.quantity >= served.capacity * t.queueCapacityPct.warn / 100.0;
     const bool crushed = crowded && waiting.quantity >= t.queuePeople.crit &&
                          waiting.quantity >= served.capacity * t.queueCapacityPct.crit / 100.0;
-    if (crowded)
+    if (g_tab == DASHBOARD_TAB_ALERTS && crowded)
         Alert(&of, crushed, waiting.quantity / (waiting.quantity + served.capacity + 1.0),
               ALERT_TEXT(STATS_TEXT_DASH_ALERT_CROWDED, Number(waiting.quantity, 1), Number(served.capacity, 0)),
               STATS_TEXT_DASH_ADVICE_CROWDED, STATS_TEXT_DASH_WHY_QUEUE, Number(t.queuePeople.at(crushed), 0),
               Number(t.queueCapacityPct.at(crushed), 0));
+    if (g_tab == DASHBOARD_TAB_ALERTS) return;
     Row* row = CivicRow(&of, served.days ? Number(served.quantity, 1).text : L"", served.quantity,
                         waiting.days ? Number(waiting.quantity, 1).text : L"", waiting.quantity);
     if (!row) return;
@@ -1181,9 +1204,10 @@ void AddService()
 bool AddLane(int family, void (*add)())
 {
     BuildingLane* lane = PanelFamilyLane(family);
-    for (int slot = 0; slot < LaneSlots(lane); ++slot)
+    const int slots = LaneSlots(lane);
+    const int days = g_tab == DASHBOARD_TAB_PRODUCTION ? LANE_RECENT_DAYS : DB_RECENT_DAYS + 1;
+    for (int slot = 0; slot < slots; ++slot)
     {
-        const int days = g_tab == DASHBOARD_TAB_PRODUCTION ? LANE_RECENT_DAYS : DB_RECENT_DAYS + 1;
         const int found = LaneCopyRecent(lane, slot, &g_lane, days);
         if (found < 0) return false;
         if (found && g_lane.loadState == g_context.loadState && Eligible(g_lane.building)) add();
@@ -1215,10 +1239,10 @@ bool AddFactories()
         if (!Eligible(factory.building)) continue;
         const int known = CopyFactoryDays(&factory, &days);
         if (known < 0) return false;
-        Building of = { factory.building, STATS_TEXT_DASH_TYPE_FACTORY, {}, -1, -1, 0 };
         char id[8];
         _snprintf_s(id, sizeof(id), _TRUNCATE, "F%04d", factory.logicalId);
-        Name(of.building, known && days.definition[0] ? days.definition : NULL, id, of.name, factory.outputs[0].name);
+        Building of = { factory.building, STATS_TEXT_DASH_TYPE_FACTORY, known && days.definition[0] ? days.definition : NULL,
+                        id, factory.outputs[0].name, -1, -1, 0 };
         int limits[FACTORY_LIMIT_COUNT] = {}, shortDays[STATS_RENDER_METRIC_CAPACITY] = {};
         double made = 0.0, factor = 0.0, workers = 0.0, needed = 0.0;
         int madeDays = 0;
@@ -1258,7 +1282,8 @@ bool AddFactories()
                 if (day->outputs[metric].descriptorSlot == 0) { made += day->outputs[metric].quantity; ++madeDays; break; }
         }
         wchar_t output[DB_CELL] = {}, problem[160];
-        if (madeDays) Resource(factory.outputs[0].name, made / madeDays, factory.primaryOutputUnit, output);
+        if (madeDays && g_tab == DASHBOARD_TAB_PRODUCTION && !Totals())
+            Resource(factory.outputs[0].name, made / madeDays, factory.primaryOutputUnit, output);
         Row* row = PlantRow(&of, output, madeDays ? made / madeDays : -1.0, of.days ? factor / of.days : -1.0, BASIS_DAY);
         for (int slot = 0; slot < factory.outputCount; ++slot)
             Production(of, row, factory.outputs[slot].name, factory.outputs[slot].unitKind, volumes[slot]);
@@ -1359,8 +1384,7 @@ bool AddHeating()
         if (!found) break;
         if (plant.loadState != g_context.loadState || plant.dayCount < 0 || plant.dayCount > HEAT_HISTORY_RENDER_DAYS) continue;
         if (!Eligible(plant.building)) continue;
-        Building of = { plant.building, STATS_TEXT_DASH_TYPE_HEAT, {}, -1, -1, 0 };
-        Name(of.building, plant.definition, plant.displayId, of.name);
+        Building of = { plant.building, STATS_TEXT_DASH_TYPE_HEAT, plant.definition, plant.displayId, NULL, -1, -1, 0 };
         CountDays(plant.days, plant.dayCount, &of);
         const double made = RecentMean(plant.days, plant.dayCount, [](const HeatRenderDay* day, double* out) {
             *out = day->generatedGJ; return day->generatedValid != 0; });
@@ -1405,8 +1429,8 @@ bool AddWater()
         if (plant.loadState != g_context.loadState || plant.dayCount < 0 || plant.dayCount > WATER_HISTORY_RENDER_DAYS) continue;
         if (!Eligible(plant.building)) continue;
         Building of = { plant.building, plant.treatmentKind == WATER_TREATMENT_TYPE_98 ? STATS_TEXT_DASH_TYPE_SEWAGE
-                                                                                       : STATS_TEXT_DASH_TYPE_WATER, {}, -1, -1, 0 };
-        Name(of.building, plant.definition, plant.displayId, of.name);
+                                                                                       : STATS_TEXT_DASH_TYPE_WATER,
+                        plant.definition, plant.displayId, NULL, -1, -1, 0 };
         CountDays(plant.days, plant.dayCount, &of);
         const double made = RecentMean(plant.days, plant.dayCount, [](const WaterRenderDay* day, double* out) {
             *out = day->rateM3PerDay; return day->rateValid != 0; });
@@ -1441,8 +1465,7 @@ bool AddMines()
         if (!found) break;
         if (mine.loadState != g_context.loadState || mine.dayCount < 0 || mine.dayCount > MINE_HISTORY_RENDER_DAYS) continue;
         if (!Eligible(mine.building)) continue;
-        Building of = { mine.building, STATS_TEXT_DASH_TYPE_MINE, {}, -1, -1, 0 };
-        Name(of.building, mine.definition, mine.displayId, of.name);
+        Building of = { mine.building, STATS_TEXT_DASH_TYPE_MINE, mine.definition, mine.displayId, NULL, -1, -1, 0 };
         CountDays(mine.days, mine.dayCount, &of);
         const double made = RecentMean(mine.days, mine.dayCount, [](const MineRenderDay* day, double* out) {
             *out = day->extracted; return day->extractedValid != 0 && !day->partial; });
@@ -1470,8 +1493,7 @@ bool AddStations()
         if (!found) break;
         if (found != 1 || station.loadState != g_context.loadState) continue;
         if (!Eligible(station.building)) continue;
-        Building of = { station.building, STATS_TEXT_DASH_TYPE_STATION, {}, -1, -1, 0 };
-        Name(of.building, station.definition, station.displayId, of.name);
+        Building of = { station.building, STATS_TEXT_DASH_TYPE_STATION, station.definition, station.displayId, NULL, -1, -1, 0 };
         CountDays(station.days, station.dayCount, &of);
         const double served = RecentMean(station.days, station.dayCount, [](const StationRecentDay* day, double* out) {
             *out = day->served; return day->served >= 0.0f; });
@@ -1524,10 +1546,9 @@ bool AddConsumers()
     {
         const FactoryWaterRow& source = snapshots[i];
         if (source.loadState != g_context.loadState || !Eligible(source.building) || !Recent(source.year, source.day)) continue;
-        Building of = { source.building, STATS_TEXT_DASH_CONSUMER, {}, source.year, source.day, 0 };
         char id[16];
         _snprintf_s(id, sizeof(id), _TRUNCATE, "F%04d", source.logicalId);
-        Name(of.building, NULL, id, of.name);
+        Building of = { source.building, STATS_TEXT_DASH_CONSUMER, NULL, id, NULL, source.year, source.day, 0 };
         if (g_waterHistory)
         {
             DashboardWaterDay days[DB_RECENT_DAYS + 1] = {};
@@ -1675,6 +1696,7 @@ void Settle()
     g_settled = g_config.context(&now) && now.loadState != 0;
     if (!g_settled) now.loadState = 0;
     if (now.loadState != g_context.loadState) Forget();
+    if (now.year != g_context.year || now.day != g_context.day) g_dirty = true;
     g_context = now;
 }
 
@@ -1682,14 +1704,18 @@ void Refresh()
 {
     if (!g_settled) return;
     const ULONGLONG clock = g_clock();
-    if (g_dirty || g_builtTab != g_tab || clock - g_builtAt >= DB_REFRESH_MS)
+    const bool due = g_retryAt ? clock >= g_retryAt : clock - g_builtAt >= DB_REFRESH_MS;
+    if (g_dirty || due)
     {
         const Built built = Build();
-        g_dirty = built != BUILT;
+        // Try a busy snapshot again next frame. If it stays busy, don't redo
+        // the whole list every frame. Input and calendar changes bypass both timers.
+        const bool retrying = g_retryAt && !g_dirty;
+        g_retryAt = built == BUILD_BUSY ? clock + (retrying ? DB_BUSY_RETRY_MS : 0) : 0;
+        g_dirty = false;
         if (built == BUILT)
         {
             g_shown ^= 1;
-            g_builtTab = g_tab;
             g_builtAt = clock;
         }
         else if (built == BUILD_CHANGED)
@@ -1907,8 +1933,8 @@ void Put(bool small, float x, float y, float room, unsigned long ink, const wcha
 void PutName(float x, float y, float room, const wchar_t* name)
 {
     const wchar_t* number = wcsrchr(name, L'(');
-    const float all = StatsDrawTextWidth(true, name);
-    if (all <= room || !number) { Put(true, x, y, room, DB_INK, name); return; }
+    if (!number) { Put(true, x, y, room, DB_INK, name); return; }
+    if (StatsDrawTextWidth(true, name) <= room) { StatsDrawLabel(true, x, y, DB_INK, name); return; }
     const float tail = StatsDrawTextWidth(true, number) + g_surface.dpi * 4.0f;
     wchar_t head[128];
     wcsncpy_s(head, 128, name, (size_t)(number - name));
@@ -2144,9 +2170,12 @@ int Measure()
 
 void Turn(int by)
 {
+    const int before = g_page;
     g_page += by;
     if (g_page >= g_pages) g_page = g_pages - 1;
     if (g_page < 0) g_page = 0;
+    // Turn(0) just clamps the page during layout, not a request for new data.
+    if (by && g_page != before) g_dirty = true;
 }
 
 // Edit a copy. Only Save (or an explicit reset) publishes it to the next
@@ -2403,6 +2432,7 @@ void Click(float x, float y)
     case HIT_CLOSE: Close(); break;
     case HIT_TITLE: g_dragging = true; g_dragX = x - g_x; g_dragY = y - g_y; break;
     case HIT_TAB:
+        if (g_page || g_detail) g_dirty = true; // reselecting this tab returns to the first page
         if (g_tab != hit->value) { g_tab = hit->value; g_dirty = true; }
         g_page = 0;
         g_detail = g_focus = NULL;
@@ -2612,12 +2642,13 @@ const Row* DrawRows(float x, float y, float room, int rows)
         return NULL;
     }
     const Row* hovered = NULL;
+    const float textOffset = TextY(0, u * DB_ROW_H);
     for (int i = 0; i < rows; ++i)
     {
         const int at = g_page * rows + i;
         if (at >= table->count) break;
         const Row* row = &table->rows[table->order[at]];
-        const float top = y + u * DB_ROW_H * (float)i, text = TextY(top, u * DB_ROW_H);
+        const float top = y + u * DB_ROW_H * (float)i, text = top + textOffset;
         const bool over = AddHit(x, top, room, u * DB_ROW_H, HIT_ROW, at, row->building);
         if (over) hovered = row;
         if (over || (g_focus && row->building == g_focus))
@@ -2650,7 +2681,7 @@ const Row* DrawRows(float x, float y, float room, int rows)
                       (g_tab == DASHBOARD_TAB_CIVIC && column == 3)))
             {
                 wchar_t percent[24];
-                _snwprintf_s(percent, 24, _TRUNCATE, L"%ls%%", Percent(row->keys[column]).text);
+                if (stand) _snwprintf_s(percent, 24, _TRUNCATE, L"%ls%%", Percent(row->keys[column]).text);
                 Bar(left, top, width, row->keys[column], g_tab == DASHBOARD_TAB_CIVIC && row->type != STATS_TEXT_DASH_TYPE_STATION,
                     stand ? percent : row->cells[column]);
             }
@@ -2671,13 +2702,33 @@ const Row* DrawRows(float x, float y, float room, int rows)
     return hovered;
 }
 
+// Both the detail heading and the footer need the selected building. Resolve
+// it once per selection and table; Build clears this cache with the table.
+const Row* SelectedRow()
+{
+    Table* table = &g_tables[g_shown];
+    if (!g_focus || !table->count) return NULL;
+    if (table->focus != g_focus)
+    {
+        table->focus = g_focus;
+        table->selected = NULL;
+        for (int i = 0; i < table->count; ++i)
+            if (table->rows[i].building == g_focus)
+            {
+                table->selected = &table->rows[i];
+                if (table->selected->trend.count) break;
+            }
+    }
+    return table->selected;
+}
+
 // In a narrow window figures sit on the row below the destination. Keep the
 // detail provider's first answer: asking twice might mix two snapshots.
 bool DrawDetail(float x, float y, float room, int rows, const wchar_t** told, bool& hasTickets)
 {
     const float u = g_surface.dpi;
-    // A different building may have been removed between the half-second
-    // refreshes. Re-index once on a miss, then verify the office itself again.
+    // A different building may have been removed between refreshes.
+    // Re-index once on a miss, then verify the office itself again.
     if (!Listed(g_detail)) IndexBuildings();
     if (!Eligible(g_detail)) return false;
     static wchar_t first[DB_LINE], text[DB_LINE], whole[DB_LINE];
@@ -2690,10 +2741,8 @@ bool DrawDetail(float x, float y, float room, int rows, const wchar_t** told, bo
     const int each = wcschr(first, L'\t') && room < u * DB_ONE_ROW && rows > 1 ? 2 : 1, fit = rows / each;
     g_pages = count > fit ? (count + fit - 1) / fit : 1;
     Turn(0);
-    const wchar_t* name = L"";
-    const Table* table = &g_tables[g_shown];
-    for (int i = 0; i < table->count; ++i)
-        if (table->rows[i].building == g_detail) name = table->rows[i].name;
+    const Row* office = SelectedRow();
+    const wchar_t* name = office ? office->name : L"";
     StatsDrawFill(x, y, room, u * DB_HEAD_H, kBand);
     const bool tickets = wcschr(first, L'\t') != NULL;
     const float metrics = (std::min)(room, 582 * u);
@@ -2846,10 +2895,8 @@ void DrawWindow()
         else if (table->count)
         {
             wchar_t text[96];
-            int critical = 0;
-            for (int i = 0; i < table->count; ++i) critical += table->rows[i].tones[0] == TONE_CRITICAL;
             if (g_tab == DASHBOARD_TAB_ALERTS)
-                StatsFormat(text, 96, STATS_TEXT_DASH_ALERT_COUNT, Number(critical, 0), Number(table->count - critical, 0));
+                StatsFormat(text, 96, STATS_TEXT_DASH_ALERT_COUNT, Number(table->critical, 0), Number(table->count - table->critical, 0));
             else StatsFormat(text, 96, STATS_TEXT_DASH_BUILDING_COUNT, Number(table->count + table->dropped, 0));
             Put(true, x, y + u * 3.0f, room, DB_INK_MUTED, text);
         }
@@ -2864,11 +2911,8 @@ void DrawWindow()
     Center(right - button - u * 104.0f, at, u * 96.0f, height, page);
     Control(right - button * 2.0f - u * 112.0f, at, button, height, StatsText(STATS_TEXT_DASH_PREV), HIT_PREVIOUS, g_page > 0);
     const float rest = room - button * 2.0f - u * 124.0f;
-    const Row* focus = NULL;
-    if (g_focus && !g_detail && !Totals())
-        for (int i = 0; i < table->count; ++i)
-            if (table->rows[i].building == g_focus && table->rows[i].trend.count) { focus = &table->rows[i]; break; }
-    if (focus)
+    const Row* focus = !g_detail && !Totals() ? SelectedRow() : NULL;
+    if (focus && focus->trend.count)
     {
         const float chart = (std::min)(180 * u, rest * 0.51f);
         Put(true, x, TextY(at, height), rest - chart - 6 * u, DB_INK, StatsText(focus->trend.label));

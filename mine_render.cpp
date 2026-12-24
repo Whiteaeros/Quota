@@ -34,7 +34,6 @@
 
 #include "tsm_abi.h"
 #include "stats_render.h"
-#include "stats_perf.h"
 #include "stats_sample_range.h"
 #include "mine_history.h"
 #include "mine_render.h"
@@ -217,7 +216,6 @@ static void MinePanelHook(void* game, void* window)
         RejectMineHook(0x080, "shared_render_thread_owner");
         return;
     }
-    const auto start = StatsPerfNow();
     __try { DrawPanel(game, window); }
     __except (g_host->faultFilter("stats mine extraction lane", GetExceptionInformation()))
     {
@@ -225,7 +223,6 @@ static void MinePanelHook(void* game, void* window)
         InterlockedExchange(&g_renderEnabled, 0);
         g_host->log("stats mine extraction lane disabled after a fault; vanilla UI remains active");
     }
-    StatsPerfRender(start);
 }
 
 void MineRenderInit(const TsmHost* host, unsigned char* exeBase,

@@ -100,6 +100,11 @@ struct Series
     unsigned char* fuelResource;
     char definition[64];
     char fuel[64];
+    HeatRenderBuilding* published;
+    void* heldDescriptor;
+    double workers, workersMax, factor;
+    bool haveState, haveStock;
+    double stock, capacity;
     int bucketOpen;
     Bucket bucket;
     int dayCount;
@@ -143,8 +148,8 @@ static void ResetIncomplete()
     g_nextIncomplete = 0;
 }
 
-#define HEAT_PERSISTENCE_RING_CAPACITY 256
-#define HEAT_IDENTITY_EVENT_CAPACITY 128
+#define HEAT_PERSISTENCE_RING_CAPACITY (2 * HEAT_HISTORY_MAX_BUILDINGS)
+#define HEAT_IDENTITY_EVENT_CAPACITY (2 * HEAT_HISTORY_MAX_BUILDINGS)
 #define HEAT_ARCHIVE_ROW_CAPACITY (HEAT_HISTORY_MAX_BUILDINGS * HEAT_HISTORY_RENDER_DAYS)
 #define HEAT_METRIC_COUNT 5
 
@@ -665,6 +670,7 @@ static void CloseBucket(Series* series, int forcePartial)
     }
     memset(&series->bucket, 0, sizeof(series->bucket));
     series->bucketOpen = 0;
+    series->published = NULL;
 }
 
 static int CompareDayKey(int year, int day, const char* epoch, const StoredDay* existing)
@@ -703,6 +709,17 @@ static void PushDay(Series* series, const StoredDay* day)
     series->days[slot] = *day;
 }
 
+static void RetireSeries(int slot)
+{
+    Series* series = &g_series[slot];
+    CloseBucket(series, 1);
+    if (slot < g_firstGone) g_firstGone = slot;
+    g_byAddress.erase(series->building, slot);
+    series->building = NULL;
+    series->seen = 0;
+    series->gone = 1;
+}
+
 static Series* FindOrClaim(void* building, int serial, int qx, int qz,
                            unsigned long long signature)
 {
@@ -711,6 +728,10 @@ static Series* FindOrClaim(void* building, int serial, int qx, int qz,
          i >= 0 && !series; i = g_byPosition.next(i))
         if (g_series[i].used && g_series[i].loadState == g_context.loadState &&
             ExactAnchor(&g_series[i], serial, qx, qz, signature)) series = &g_series[i];
+    // An address belongs to just one live identity, even when it changes
+    // straight to another heat plant or to an anchor restored from disk.
+    int former = g_byAddress.find(building);
+    if (former >= 0 && &g_series[former] != series) RetireSeries(former);
     if (series && !series->gone && (!series->building || series->building == building))
     {
         if (!series->building) g_byAddress.put(building, (int)(series - g_series));
@@ -845,6 +866,7 @@ static void MarkBuildingIncomplete(void* building)
     int known = g_byAddress.find(building);
     if (known >= 0)
     {
+        g_series[known].heldDescriptor = NULL;
         g_series[known].missed = 0; // it cannot be read, but it is still there
         Bucket* day = OpenBucket(&g_series[known]);
         day->flowInvalid = 1;
@@ -870,15 +892,26 @@ static void MarkBuildingIncomplete(void* building)
 
 static void Publish()
 {
+    auto burn = [](const HeatRenderDay& day) {
+        return day.fuelConsumedValid ? day.fuelConsumed : -1.0;
+    };
     g_publishedIndex.clear();
     g_publishedCount = 0;
     for (int i = 0; i < HEAT_HISTORY_MAX_BUILDINGS; ++i)
     {
         Series* series = &g_series[i];
-        if (!series->used || !series->seen) continue;
+        if (!series->used || !series->seen) { series->published = NULL; continue; }
         if (g_publishedIndex.find(series->building) < 0)
             g_publishedIndex.put(series->building, g_publishedCount);
         HeatRenderBuilding* out = &g_published[g_publishedCount++];
+        // Same slot, same open day at the end: only that day has changed.
+        // CloseBucket and a disappearance both invalidate this shortcut.
+        if (series->published == out)
+        {
+            BuildRenderDay(&series->bucket, &out->days[out->dayCount - 1]);
+            ConnectedStock::RecordBurn(*out, burn);
+            continue;
+        }
         // Every header field is assigned below. Only the occupied daily tail
         // and span prefix are visible; do not clear 20 KiB per plant first.
         out->building = series->building;
@@ -911,6 +944,7 @@ static void Publish()
                 visible[insert] = open;
                 ++visibleCount;
             }
+            series->published = insert == visibleCount - 1 ? out : NULL;
         }
         int first = visibleCount > HEAT_HISTORY_RENDER_DAYS
             ? visibleCount - HEAT_HISTORY_RENDER_DAYS : 0;
@@ -919,9 +953,7 @@ static void Publish()
             out->days[d - first] = visible[d].render;
         memcpy(&out->span, &series->span, offsetof(HeatSpanRing, buckets) +
                sizeof(HeatSpanBucket) * (size_t)series->span.count);
-        ConnectedStock::RecordBurn(*out, [](const HeatRenderDay& day) {
-            return day.fuelConsumedValid ? day.fuelConsumed : -1.0;
-        });
+        ConnectedStock::RecordBurn(*out, burn);
     }
     g_health.published = g_publishedCount;
     InterlockedIncrement(&g_healthSequence);
@@ -1580,6 +1612,99 @@ static bool MissingCauseIsMeasuredZero(int cause, unsigned long long callsite2On
     return cause == HEAT_MISSING_NO_RECORD && IdleZeroPermitted(callsite2OnlySeen);
 }
 
+static __declspec(noinline) Series* ReadHeatIdentity(unsigned char* building, unsigned char* typeDesc,
+                                                      int primaryType)
+{
+    if (!StatsSampleRange(building + g_config.buildingTypeDescOffset, sizeof(void*)) ||
+        *(void**)(building + g_config.buildingTypeDescOffset) != typeDesc ||
+        !StatsSampleRange(typeDesc + g_config.typeDescTypeOffset, sizeof(int)) ||
+        *(int*)(typeDesc + g_config.typeDescTypeOffset) != primaryType ||
+        !StatsSampleRange(building + g_config.serializationIndexOffset, sizeof(int)) ||
+        !StatsSampleRange(building + g_config.positionXOffset, sizeof(float)) ||
+        !StatsSampleRange(building + g_config.positionZOffset, sizeof(float)) ||
+        !StatsSampleRange(building + g_config.completionOffset, sizeof(float)) ||
+        (g_config.storageVectorOffset == PF_B_STORAGES && !StatsSampleRange(building + PF_B_DEMOLISHED, 1)))
+    { ++g_health.invalidSamples; MarkBuildingIncomplete(building); return NULL; }
+    if (g_config.storageVectorOffset == PF_B_STORAGES && building[PF_B_DEMOLISHED])
+    {
+        int slot = g_byAddress.find(building);
+        if (slot >= 0) RetireSeries(slot);
+        return NULL;
+    }
+    float x = *(float*)(building + g_config.positionXOffset);
+    float z = *(float*)(building + g_config.positionZOffset);
+    float completion = *(float*)(building + g_config.completionOffset);
+    if (!_finite(x) || !_finite(z) || !_finite(completion))
+    { ++g_health.invalidSamples; MarkBuildingIncomplete(building); return NULL; }
+    if (completion < 0.999f) return NULL;
+    int serial = *(int*)(building + g_config.serializationIndexOffset);
+    int qx = (int)floor(x * 4.0f + 0.5f), qz = (int)floor(z * 4.0f + 0.5f);
+    char definition[64];
+    if (!ReadName(typeDesc + g_config.typeDescNameOffset, definition, sizeof(definition)))
+    { ++g_health.invalidSamples; MarkBuildingIncomplete(building); return NULL; }
+    RecipeSet production, consumption;
+    if (!ReadRecipes(typeDesc, g_config.productionRecipesOffset, &production) ||
+        !ReadRecipes(typeDesc, g_config.consumptionRecipesOffset, &consumption) ||
+        production.count < 1 || consumption.count < 1)
+    { ++g_health.invalidSamples; MarkBuildingIncomplete(building); return NULL; }
+    int heatIndex = -1;
+    for (int i = 0; i < production.count; ++i)
+        if (strcmp(production.name[i], "heat") == 0) { heatIndex = i; break; }
+    if (heatIndex < 0)
+    { ++g_health.invalidSamples; MarkBuildingIncomplete(building); return NULL; }
+    unsigned long long productionDigest = RecipeDigest(&production, "HEAT-PRODUCTION-V1");
+    unsigned long long consumptionDigest = RecipeDigest(&consumption, "HEAT-CONSUMPTION-V1");
+    unsigned long long signature = HeatSignature(definition, production.name[heatIndex],
+                                                  consumption.name[0], productionDigest,
+                                                  consumptionDigest);
+    Series* series = FindOrClaim(building, serial, qx, qz, signature);
+    if (!series) return NULL;
+    if (series->missed || series->fuelResource != consumption.resource[0]) series->haveState = false;
+    series->heatResource = production.resource[heatIndex];
+    series->fuelResource = consumption.resource[0];
+    series->productionDigest = productionDigest;
+    series->consumptionDigest = consumptionDigest;
+    strcpy_s(series->definition, sizeof(series->definition), definition);
+    strcpy_s(series->fuel, sizeof(series->fuel), consumption.name[0]);
+    return series;
+}
+
+static bool ReadHeatState(unsigned char* building, unsigned char* typeDesc, Series* series)
+{
+    if (!StatsSampleRange(building + g_config.factorOffset, sizeof(float)) ||
+        !StatsSampleRange(building + g_config.workersBeginOffset, sizeof(void*)) ||
+        !StatsSampleRange(building + g_config.workersEndOffset, sizeof(void*)) ||
+        !StatsSampleRange(typeDesc + g_config.workersMaxOffset, sizeof(int)))
+        return false;
+    float factor = *(float*)(building + g_config.factorOffset);
+    unsigned char* workersBegin = *(unsigned char**)(building + g_config.workersBeginOffset);
+    unsigned char* workersEnd = *(unsigned char**)(building + g_config.workersEndOffset);
+    ULONG_PTR wa = (ULONG_PTR)workersBegin, wb = (ULONG_PTR)workersEnd;
+    int workersMax = *(int*)(typeDesc + g_config.workersMaxOffset);
+    if (!_finite(factor) || factor < 0.0f || factor > 1.0f ||
+        ((!workersBegin || !workersEnd) && workersBegin != workersEnd) || wb < wa ||
+        ((wb - wa) % sizeof(void*)) != 0 || (wb - wa) / sizeof(void*) > g_config.workersCountCap ||
+        workersMax < 0 || (unsigned)workersMax > g_config.workersCountCap)
+        return false;
+    if (g_context.elapsedWeight > 0.0)
+    {
+        series->workers = (double)(wb - wa) / sizeof(void*);
+        series->workersMax = StatsCrewLayout(g_config.workersBeginOffset, g_config.workersMaxOffset)
+            ? StatsEffectiveCrew(building, workersMax) : workersMax;
+        series->factor = factor;
+        // A stale optional store must not invalidate measured heat generation.
+        __try { series->haveStock = ReadFuelStock(building, series->fuelResource,
+                                                  &series->stock, &series->capacity); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { series->haveStock = false; }
+        series->haveState = true;
+    }
+    // A first observation during a pause can identify the plant but has no
+    // stock reading. Force that read on its first tick with exposure.
+    else if (series->heldDescriptor != typeDesc) series->haveState = false;
+    series->heldDescriptor = typeDesc;
+    return true;
+}
+
 static __declspec(noinline) void SampleHeatBuilding(void* buildingPointer, void* guardedTypeDescriptor,
                                 int primaryType, const HeatAcceptedSample* accepted)
 {
@@ -1592,52 +1717,14 @@ static __declspec(noinline) void SampleHeatBuilding(void* buildingPointer, void*
     if (!building || !typeDesc || primaryType != (int)g_config.heatPlantType ||
         g_context.elapsedWeight < 0.0)
     { ++g_health.invalidSamples; MarkBuildingIncomplete(buildingPointer); return; }
-    if (!StatsSampleRange(building + g_config.buildingTypeDescOffset, sizeof(void*)) ||
-        *(void**)(building + g_config.buildingTypeDescOffset) != typeDesc ||
-        !StatsSampleRange(typeDesc + g_config.typeDescTypeOffset, sizeof(int)) ||
-        *(int*)(typeDesc + g_config.typeDescTypeOffset) != primaryType ||
-        !StatsSampleRange(building + g_config.serializationIndexOffset, sizeof(int)) ||
-        !StatsSampleRange(building + g_config.positionXOffset, sizeof(float)) ||
-        !StatsSampleRange(building + g_config.positionZOffset, sizeof(float)) ||
-        !StatsSampleRange(building + g_config.completionOffset, sizeof(float)))
-    { ++g_health.invalidSamples; MarkBuildingIncomplete(buildingPointer); return; }
-    float x = *(float*)(building + g_config.positionXOffset);
-    float z = *(float*)(building + g_config.positionZOffset);
-    float completion = *(float*)(building + g_config.completionOffset);
-    if (!_finite(x) || !_finite(z) || !_finite(completion))
-    { ++g_health.invalidSamples; MarkBuildingIncomplete(buildingPointer); return; }
-    if (completion < 0.999f) return;
-    char definition[64];
-    if (!ReadName(typeDesc + g_config.typeDescNameOffset, definition, sizeof(definition)))
-    { ++g_health.invalidSamples; MarkBuildingIncomplete(buildingPointer); return; }
-    RecipeSet production, consumption;
-    if (!ReadRecipes(typeDesc, g_config.productionRecipesOffset, &production) ||
-        !ReadRecipes(typeDesc, g_config.consumptionRecipesOffset, &consumption) ||
-        production.count < 1 || consumption.count < 1)
-    { ++g_health.invalidSamples; MarkBuildingIncomplete(buildingPointer); return; }
-    int heatIndex = -1;
-    for (int i = 0; i < production.count; ++i)
-        if (strcmp(production.name[i], "heat") == 0) { heatIndex = i; break; }
-    if (heatIndex < 0)
-    { ++g_health.invalidSamples; MarkBuildingIncomplete(buildingPointer); return; }
-    unsigned long long productionDigest = RecipeDigest(&production, "HEAT-PRODUCTION-V1");
-    unsigned long long consumptionDigest = RecipeDigest(&consumption, "HEAT-CONSUMPTION-V1");
-    unsigned long long signature = HeatSignature(definition, production.name[heatIndex],
-                                                  consumption.name[0], productionDigest,
-                                                  consumptionDigest);
-    int serial = *(int*)(building + g_config.serializationIndexOffset);
-    Series* series = FindOrClaim(building, serial, (int)floor(x * 4.0f + 0.5f),
-                                 (int)floor(z * 4.0f + 0.5f),
-                                 signature);
+    int slot = StatsSampleDue() ? -1 : g_byAddress.find(building);
+    Series* series = slot >= 0 ? &g_series[slot] : NULL;
+    bool reuse = series && !series->missed && series->heldDescriptor == typeDesc &&
+                 (series->haveState || g_context.elapsedWeight == 0.0);
+    if (!reuse) series = ReadHeatIdentity(building, typeDesc, primaryType);
     if (!series) return;
     series->seen = 1;
     series->missed = 0;
-    series->heatResource = production.resource[heatIndex];
-    series->fuelResource = consumption.resource[0];
-    series->productionDigest = productionDigest;
-    series->consumptionDigest = consumptionDigest;
-    strcpy_s(series->definition, sizeof(series->definition), definition);
-    strcpy_s(series->fuel, sizeof(series->fuel), consumption.name[0]);
     if (!series->identityQueued) PushIdentityEvent(series);
     ++g_health.eligible;
     ++g_health.live;
@@ -1705,22 +1792,10 @@ static __declspec(noinline) void SampleHeatBuilding(void* buildingPointer, void*
         { day->flowInvalid = 1; ++g_health.incompleteTransactions; }
     }
 
-    if (!StatsSampleRange(building + g_config.factorOffset, sizeof(float)) ||
-        !StatsSampleRange(building + g_config.workersBeginOffset, sizeof(void*)) ||
-        !StatsSampleRange(building + g_config.workersEndOffset, sizeof(void*)) ||
-        !StatsSampleRange(typeDesc + g_config.workersMaxOffset, sizeof(int)))
+    // Only state is sampled in slices. Every transaction above and every tick's
+    // actual exposure below belong to the current bucket, even across midnight.
+    if (!reuse && !ReadHeatState(building, typeDesc, series))
     { ++g_health.invalidSamples; MarkBuildingIncomplete(buildingPointer); return; }
-    float factor = *(float*)(building + g_config.factorOffset);
-    unsigned char* workersBegin = *(unsigned char**)(building + g_config.workersBeginOffset);
-    unsigned char* workersEnd = *(unsigned char**)(building + g_config.workersEndOffset);
-    ULONG_PTR wa = (ULONG_PTR)workersBegin, wb = (ULONG_PTR)workersEnd;
-    int workersMax = *(int*)(typeDesc + g_config.workersMaxOffset);
-    if (!_finite(factor) || factor < 0.0f || factor > 1.0f ||
-        ((!workersBegin || !workersEnd) && workersBegin != workersEnd) || wb < wa ||
-        ((wb - wa) % sizeof(void*)) != 0 || (wb - wa) / sizeof(void*) > g_config.workersCountCap ||
-        workersMax < 0 || (unsigned)workersMax > g_config.workersCountCap)
-    { ++g_health.invalidSamples; MarkBuildingIncomplete(buildingPointer); return; }
-    double stock = 0.0, capacity = 0.0;
     if (g_context.elapsedWeight > 0.0)
     {
         double weight = g_context.elapsedWeight;
@@ -1729,21 +1804,17 @@ static __declspec(noinline) void SampleHeatBuilding(void* buildingPointer, void*
         // never exceed intervals: a tick with no exposure contributes to
         // neither, and to no average either.
         if (idleZero) ++day->idleIntervals;
-        day->workersWeighted += ((double)(wb - wa) / sizeof(void*)) * weight;
-        if (StatsCrewLayout(g_config.workersBeginOffset, g_config.workersMaxOffset))
-            workersMax = StatsEffectiveCrew(building, workersMax);
-        day->workersMaxWeighted += workersMax * weight;
-        day->factorWeighted += factor * weight;
+        if (reuse && series->haveStock && g_config.storageVectorOffset == PF_B_STORAGES)
+            ConnectedStock::Replay(building);
+        day->workersWeighted += series->workers * weight;
+        day->workersMaxWeighted += series->workersMax * weight;
+        day->factorWeighted += series->factor * weight;
         day->stateWeight += weight;
         day->stateValid = 1;
-        // A stale optional store must not invalidate measured heat generation.
-        bool haveStock;
-        __try { haveStock = ReadFuelStock(building, series->fuelResource, &stock, &capacity); }
-        __except (EXCEPTION_EXECUTE_HANDLER) { haveStock = false; }
-        if (haveStock)
+        if (series->haveStock)
         {
-            day->stockWeighted += stock * weight;
-            day->capacityWeighted += capacity * weight;
+            day->stockWeighted += series->stock * weight;
+            day->capacityWeighted += series->capacity * weight;
             day->stockWeight += weight;
         }
         else day->stockInvalid = 1;
@@ -1760,16 +1831,6 @@ __declspec(noinline) void HeatHistoryObserveBuilding(void* buildingPointer, void
         ++g_health.invalidSamples;
         MarkBuildingIncomplete(buildingPointer);
     }
-}
-
-static void RetireSeries(int slot)
-{
-    Series* series = &g_series[slot];
-    CloseBucket(series, 1);
-    if (slot < g_firstGone) g_firstGone = slot;
-    g_byAddress.erase(series->building, slot);
-    series->building = NULL;
-    series->gone = 1;
 }
 
 void HeatHistoryObserveBuildingTypeChange(void* building, int primaryType)

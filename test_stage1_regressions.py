@@ -282,7 +282,7 @@ MUTATIONS = {
         ("        M1AcceptedGapAll(snapshot->year, snapshot->dayOfYear);\n", "        {}\n"),
     ], ("a_dispatch_nothing_was_sampled_in_leaves_no_accepted_total",)),
     "i7_only_the_first_64_factories_open": ("worlds", "stats.cpp", [
-        ("g_renderFactoryCount >= STATS_RENDER_FACTORY_CAPACITY)", "g_renderFactoryCount >= MAX_FACTORIES)"),
+        ("g_renderFactoryCount >= STATS_RENDER_FACTORY_CAPACITY)", "g_renderFactoryCount >= 64)"),
     ], ("every_factory_can_be_opened",)),
     "i7_failed_promotions_pile_up": ("worlds", "history_persistence.cpp", [
         ("    HistoryPersistenceRemoveDirectory(directory);\n    RemoveDirectoryA(folderPath);\n", ""),

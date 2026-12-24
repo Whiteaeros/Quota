@@ -9,7 +9,7 @@
 struct TsmHost;
 
 // One mine past the cap costs that mine its history and nobody else's.
-#define MINE_HISTORY_MAX_BUILDINGS 128
+#define MINE_HISTORY_MAX_BUILDINGS 256
 // First MAX_BUILDINGS as they come, then only mines already tracked; see
 // STORAGE_MAX_SAMPLES for why twice the cap is always enough.
 #define MINE_HISTORY_MAX_SAMPLES (MINE_HISTORY_MAX_BUILDINGS * 2)
@@ -23,8 +23,8 @@ struct TsmHost;
 // choose the same resolution for the same range.
 //
 // Mine is the cheap one. A bucket here carries ONE series, not 128, so the ring
-// is 40 bytes a frame against the warehouse's 3096: 4 KB per mine, under 500 KB
-// across all 128 of them. There was never a memory argument against giving this lane its
+// is 40 bytes a frame against the warehouse's 3096: 4 KB per mine, under 1 MB
+// across all 256 of them. There was never a memory argument against giving this lane its
 // full history.
 #define MINE_HISTORY_SPAN_FRAMES 96
 #define MINE_DEFINITION_CAPACITY 128

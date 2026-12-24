@@ -24,9 +24,6 @@ namespace
 {
 // Dispatches with time in them a building must go unseen before its slot may be used for another.
 #define LANE_STALE_TICKS 30
-// Every building closes its day on the same tick, and one tick can announce all of them.
-#define LANE_ROW_RING (LANE_MAX_BUILDINGS * 4)
-#define LANE_EVENT_RING (LANE_MAX_BUILDINGS * 2)
 #define LANE_ANNEX_RING 1024
 // One normal batch per pump. The other lanes get their turn in between.
 #define LANE_ROWS_PER_PUMP 64
@@ -51,6 +48,7 @@ struct Series
     int missed;
     int changed; // since it was last published
     bool annexChanged;
+    bool hasSample;
     int published; // reset with the slot, even when its storage is reused
     int closedSincePublish;
     void* building;
@@ -71,6 +69,7 @@ struct Series
     void* annex; // NULL where the family has none
     int hasLevel; // `level` is of the end of the last tick, and nothing was missed since
     double level;
+    LaneSample held; // survives midnight, never a change of identity
 };
 
 struct Published
@@ -165,7 +164,7 @@ struct Reporter
     HistoryPersistenceRow row; // scratch; 13 KB
 };
 
-bool FiniteNonnegative(double value) { return _finite(value) != 0 && value >= 0.0; }
+bool FiniteNonnegative(double value) { return value >= 0.0 && value <= DBL_MAX; }
 
 bool CopyFixed(const char* source, char* destination, size_t capacity)
 {
@@ -370,7 +369,7 @@ struct BuildingLane
     // Simulation thread.
     LaneDispatchContext context;
     volatile LONG open; // written here, read by the health line of another thread
-    Series series[LANE_MAX_BUILDINGS];
+    Series* series; // spec->capacity, including the last readings
     StatsTrackedIndex<LANE_MAX_BUILDINGS> index;
     StatsHistoryIndex<LANE_MAX_BUILDINGS> identities;
     int extent, firstUnused, firstGone;
@@ -395,9 +394,11 @@ struct BuildingLane
     StatsIndex<LANE_MAX_BUILDINGS> publishedIndex; // same sequence as published[]
 
     // Between the simulation and the reporter thread.
-    ClosedRow rows[LANE_ROW_RING];
+    ClosedRow* rows;
+    int rowCapacity;
     volatile LONG rowWrite, rowRead;
-    IdentityEvent events[LANE_EVENT_RING];
+    IdentityEvent* events;
+    int eventCapacity;
     volatile LONG eventWrite, eventRead;
     ClosedEvent* closed; // LANE_ANNEX_RING of them, or NULL in a lane without an annex
     volatile LONG closedWrite, closedRead;
@@ -410,9 +411,7 @@ struct BuildingLane
     volatile LONG64 invalidSamples, overflows, droppedRows, ioErrors, renderFaults;
 };
 
-static_assert((LANE_ROW_RING & (LANE_ROW_RING - 1)) == 0 &&
-              (LANE_EVENT_RING & (LANE_EVENT_RING - 1)) == 0 &&
-              (LANE_ANNEX_RING & (LANE_ANNEX_RING - 1)) == 0, "lane rings must be powers of two");
+static_assert((LANE_ANNEX_RING & (LANE_ANNEX_RING - 1)) == 0, "lane rings must be powers of two");
 
 namespace
 {
@@ -460,12 +459,12 @@ void IndexIdentity(BuildingLane* lane, Series* s)
 
 void ClearSeries(BuildingLane* lane)
 {
-    for (int i = 0; i < LANE_MAX_BUILDINGS; ++i)
+    for (int i = 0; i < lane->spec->capacity; ++i)
     {
         free(lane->series[i].history);
         free(lane->series[i].annex);
     }
-    memset(lane->series, 0, sizeof(lane->series));
+    memset(lane->series, 0, sizeof(Series) * lane->spec->capacity);
     lane->index.clear();
     lane->identities.clear();
     lane->extent = lane->firstUnused = 0;
@@ -543,8 +542,8 @@ void Publish(BuildingLane* lane)
 void PushRow(BuildingLane* lane, const Series* series, const LaneDay* day)
 {
     LONG write = lane->rowWrite;
-    ClosedRow* row = &lane->rows[write & (LANE_ROW_RING - 1)];
-    if ((unsigned)(write - InterlockedCompareExchange(&lane->rowRead, 0, 0)) >= LANE_ROW_RING ||
+    ClosedRow* row = &lane->rows[write & (lane->rowCapacity - 1)];
+    if ((unsigned)(write - InterlockedCompareExchange(&lane->rowRead, 0, 0)) >= (unsigned)lane->rowCapacity ||
         InterlockedCompareExchange(&row->ready, 0, 0))
     {
         ArchiveFailed(lane, &lane->droppedRows);
@@ -617,7 +616,10 @@ void MarkDispatchIncomplete(BuildingLane* lane)
     if (!lane->dateValid) return;
     lane->gapOrdinal = lane->dateOrdinal;
     for (int i = 0; i < lane->extent; ++i)
+    {
+        lane->series[i].hasSample = false;
         if (lane->series[i].bucketOpen) lane->series[i].bucket.gap = 1;
+    }
 }
 
 bool PrepareDate(BuildingLane* lane, int year, int day)
@@ -691,8 +693,9 @@ bool BindSeeded(BuildingLane* lane, Series* series, void* building)
 // older is demolished, so it says nothing about who this is.
 Series* FindOrClaim(BuildingLane* lane, void* building, const LaneSample* sample)
 {
-    const unsigned long long signature = LaneSignature(sample->definition, sample->type);
     Series* former = FindByAddress(lane, building);
+    if (former && sample == &former->held) return former;
+    const unsigned long long signature = LaneSignature(sample->definition, sample->type);
     if (former && former->qx == sample->qx && former->qz == sample->qz &&
         former->signature == signature) return former;
     // A building keeps its address while it stands, so whatever else is known by it has left.
@@ -774,10 +777,10 @@ Series* FindOrClaim(BuildingLane* lane, void* building, const LaneSample* sample
 void PushIdentityEvent(BuildingLane* lane, Series* series)
 {
     LONG write = lane->eventWrite;
-    IdentityEvent* event = &lane->events[write & (LANE_EVENT_RING - 1)];
+    IdentityEvent* event = &lane->events[write & (lane->eventCapacity - 1)];
     HistoryPersistenceIdentity* identity = &event->identity;
     // Not queued is tried again on the next tick.
-    if ((unsigned)(write - InterlockedCompareExchange(&lane->eventRead, 0, 0)) >= LANE_EVENT_RING ||
+    if ((unsigned)(write - InterlockedCompareExchange(&lane->eventRead, 0, 0)) >= (unsigned)lane->eventCapacity ||
         InterlockedCompareExchange(&event->ready, 0, 0)) return;
     memset(identity, 0, sizeof(*identity)); // the list position stays 0; see FindOrClaim
     if (!EncodeIdentity(series->definition, series->type, identity->definition,
@@ -883,11 +886,11 @@ void PumpIdentityEvents(BuildingLane* lane)
 {
     Reporter* reporter = &lane->reporter;
     HistoryPersistenceLane files = Files(lane);
-    for (int count = 0; count < LANE_EVENT_RING; ++count)
+    for (int count = 0; count < lane->eventCapacity; ++count)
     {
         LONG read = lane->eventRead;
         if (read == InterlockedCompareExchange(&lane->eventWrite, 0, 0)) break;
-        IdentityEvent* event = &lane->events[read & (LANE_EVENT_RING - 1)];
+        IdentityEvent* event = &lane->events[read & (lane->eventCapacity - 1)];
         if (!InterlockedCompareExchange(&event->ready, 0, 0)) break;
         char resolved[LANE_FOLDER_CAPACITY] = {};
         if (event->loadState == reporter->loadState &&
@@ -906,7 +909,7 @@ void PumpIdentityEvents(BuildingLane* lane)
 
 void WriteClosedRows(BuildingLane* lane, int limit)
 {
-    HistoryPersistenceAppendRows(Files(lane), lane->rows, LANE_ROW_RING,
+    HistoryPersistenceAppendRows(Files(lane), lane->rows, lane->rowCapacity,
                                  &lane->rowRead, &lane->rowWrite, limit,
         [lane](const ClosedRow& closed) {
             HistoryPersistenceRow* row = &lane->reporter.row;
@@ -1054,7 +1057,7 @@ void AdoptContext(BuildingLane* lane)
     // The collector closed the last context before it asked for this one. All of it goes to
     // disk first: what is read below decides which ids are free.
     PumpIdentityEvents(lane);
-    WriteClosedRows(lane, LANE_ROW_RING);
+    WriteClosedRows(lane, lane->rowCapacity);
     WriteEvents(lane, LANE_ANNEX_RING);
     HistoryPersistenceCloseArchive(&reporter->archive);
     // Whoever asked for this has done with the last seed, taken or not.
@@ -1118,8 +1121,21 @@ BuildingLane* LaneCreate(const TsmHost* host, const LaneSpec* spec)
         !spec->annexBytes != !spec->annexLimit || spec->annexLimit > spec->annexSize) return NULL;
     BuildingLane* lane = (BuildingLane*)calloc(1, sizeof(BuildingLane));
     if (!lane) return NULL;
-    if (spec->annexSize && !(lane->closed = (ClosedEvent*)calloc(LANE_ANNEX_RING, sizeof(ClosedEvent))))
+    // Every building closes its day on the same tick. Keep the old minimum for
+    // small families and the same four days of headroom for the larger ones.
+    int slots = 256;
+    while (slots < spec->capacity) slots *= 2;
+    lane->rowCapacity = slots * 4;
+    lane->eventCapacity = slots * 2;
+    lane->series = (Series*)calloc(spec->capacity, sizeof(Series));
+    lane->rows = (ClosedRow*)calloc(lane->rowCapacity, sizeof(ClosedRow));
+    lane->events = (IdentityEvent*)calloc(lane->eventCapacity, sizeof(IdentityEvent));
+    if (!lane->series || !lane->rows || !lane->events ||
+        (spec->annexSize && !(lane->closed = (ClosedEvent*)calloc(LANE_ANNEX_RING, sizeof(ClosedEvent)))))
     {
+        free(lane->events);
+        free(lane->rows);
+        free(lane->series);
         free(lane);
         return NULL;
     }
@@ -1174,6 +1190,12 @@ void LaneBeginDispatch(BuildingLane* lane, const LaneDispatchContext* context)
 // when the dispatch ends.
 static bool TimePassed(const BuildingLane* lane) { return lane->context.elapsedWeight > 0.0; }
 
+LaneSample* LaneHeldSample(BuildingLane* lane, void* building, int type)
+{
+    Series* s = LaneOpen(lane) ? FindByAddress(lane, building) : NULL;
+    return s && s->hasSample && s->type == type ? &s->held : NULL;
+}
+
 void LaneObserve(BuildingLane* lane, void* building, LaneOutcome outcome, const LaneSample* sample)
 {
     if (!LaneOpen(lane)) return;
@@ -1190,6 +1212,7 @@ void LaneObserve(BuildingLane* lane, void* building, LaneOutcome outcome, const 
         if (outcome == LANE_UNREADABLE) InterlockedIncrement64(&lane->invalidSamples);
         if (!known) { if (outcome == LANE_UNREADABLE) lane->unidentified = 1; return; }
         if (outcome == LANE_DEMOLISHED) { Retire(lane, known); return; }
+        known->hasSample = false;
         if (outcome == LANE_NOT_ELIGIBLE) return; // goes stale unless it comes back
         known->seen = 1;
         known->missed = 0;
@@ -1199,6 +1222,11 @@ void LaneObserve(BuildingLane* lane, void* building, LaneOutcome outcome, const 
     }
     Series* series = FindOrClaim(lane, building, sample);
     if (!series) return;
+    if (sample != &series->held)
+    {
+        series->held = *sample;
+        series->hasSample = true;
+    }
     series->seen = 1;
     series->missed = 0;
     if (!series->identityQueued) PushIdentityEvent(lane, series);
@@ -1251,6 +1279,7 @@ void LaneEndDispatch(BuildingLane* lane)
         {
             Series* series = &lane->series[i];
             if (!series->used || series->gone || series->seen) continue;
+            if (weight > 0.0) series->hasSample = false;
             if (series->bucketOpen && weight > 0.0) series->bucket.gap = 1;
             else if (weight > 0.0) series->closedOrdinal = -2; // today has a gap before it is opened
             // It may be what could not be read, and unreadable is not demolished. And nothing goes

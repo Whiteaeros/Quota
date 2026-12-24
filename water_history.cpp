@@ -26,8 +26,8 @@ namespace
 {
 // Dispatches a plant must go unseen before its slot may be used for another.
 #define WATER_STALE_TICKS 30
-#define WATER_ROW_RING_CAPACITY 128
-#define WATER_IDENTITY_EVENT_CAPACITY 128
+#define WATER_ROW_RING_CAPACITY (2 * WATER_HISTORY_MAX_BUILDINGS)
+#define WATER_IDENTITY_EVENT_CAPACITY (2 * WATER_HISTORY_MAX_BUILDINGS)
 #define WATER_ARCHIVE_ROW_CAPACITY (WATER_HISTORY_MAX_BUILDINGS * WATER_HISTORY_RENDER_DAYS)
 
 struct Bucket
@@ -52,6 +52,20 @@ struct StoredDay
     char epoch[WATER_HISTORY_EPOCH_CAPACITY];
 };
 
+struct Sample
+{
+    int treatmentKind;
+    int serial;
+    int qx;
+    int qz;
+    unsigned long long signature;
+    double rate;
+    double workers;
+    double workersNeeded;
+    double productivity;
+    char definition[WATER_HISTORY_DEFINITION_CAPACITY];
+};
+
 struct Series
 {
     int used;
@@ -70,25 +84,14 @@ struct Series
     int qz;
     unsigned long long signature;
     char definition[WATER_HISTORY_DEFINITION_CAPACITY];
+    void* heldDescriptor;
+    Sample held;
+    WaterRenderBuilding* published;
     int bucketOpen;
     Bucket bucket;
     int dayCount;
     StoredDay days[WATER_HISTORY_RENDER_DAYS];
     HeatSpanRing span;
-};
-
-struct Sample
-{
-    int treatmentKind;
-    int serial;
-    int qx;
-    int qz;
-    unsigned long long signature;
-    double rate;
-    double workers;
-    double workersNeeded;
-    double productivity;
-    char definition[WATER_HISTORY_DEFINITION_CAPACITY];
 };
 
 struct RowSlot { volatile LONG ready; HistoryPersistenceRow row; };
@@ -445,6 +448,7 @@ void CloseBucket(Series* series, bool forcePartial)
     CopyFixed(bucket->epoch, day.epoch, sizeof(day.epoch));
     InsertDay(series->days, &series->dayCount, WATER_HISTORY_RENDER_DAYS, &day);
     AddToSpan(&series->span, &day.render);
+    series->published = NULL;
     if (complete)
     {
         static HistoryPersistenceRow row; // 13 KB; simulation thread only
@@ -573,6 +577,7 @@ enum ReadResult
     READ_FAILED,     // it may be a plant with a history, and this tick of it is unknown
     READ_NOT_A_PLANT, // under construction, or not a treatment plant this lane understands
     READ_DEMOLISHED,
+    READ_HELD,
     READ_OK
 };
 
@@ -662,15 +667,15 @@ Series* FindOrClaim(void* building, const Sample* sample)
         if (g_series[i].used && g_series[i].serial == sample->serial &&
             g_series[i].qx == sample->qx && g_series[i].qz == sample->qz &&
             g_series[i].signature == sample->signature) series = &g_series[i];
+    // A plant keeps its address while it stands, so whatever else is known by this one left.
+    Series* former = FindByAddress(building);
+    if (former && former != series) Retire(former);
     if (series && !series->gone && (!series->building || series->building == building))
     {
         if (!series->building) g_byAddress.put(building, (int)(series - g_series));
         series->building = building;
         return series;
     }
-    // A plant keeps its address while it stands, so whatever else is known by this one left.
-    Series* former = FindByAddress(building);
-    if (former && former != series) Retire(former);
     int logicalId = g_nextLogicalId, generation = 1, replacedLogicalId = 0;
     if (series)
     {
@@ -763,13 +768,16 @@ void Publish(void)
     g_tracked.clear();
     for (int i = 0; i < WATER_HISTORY_MAX_BUILDINGS; ++i)
     {
-        const Series* series = &g_series[i];
+        Series* series = &g_series[i];
         if (!series->used || !series->building) continue;
         g_tracked.put(series->building, i);
-        if (!series->seen) continue;
+        if (!series->seen) { series->published = NULL; continue; }
         if (g_publishedIndex.find(series->building) < 0)
             g_publishedIndex.put(series->building, g_publishedCount);
         WaterRenderBuilding* out = &g_published[g_publishedCount++];
+        // Only closed days are visible. Recopy on close or when the list moves.
+        if (series->published == out) continue;
+        series->published = out;
         out->building = series->building;
         out->loadState = series->loadState;
         out->logicalId = series->logicalId;
@@ -1094,6 +1102,8 @@ bool WaterHistoryInit(const TsmHost* host, const WaterHistoryConfig* config)
 
 void WaterHistorySetNativeDescriptors(void* water, void* usageWater)
 {
+    if (water != g_nativeWater || usageWater != g_nativeUsageWater)
+        for (Series& series : g_series) series.heldDescriptor = NULL;
     g_nativeWater = water;
     g_nativeUsageWater = usageWater;
 }
@@ -1131,12 +1141,16 @@ void WaterHistoryObserveBuilding(void* building, void* guardedTypeDescriptor, in
     if (!g_open || (primaryType != WATER_TREATMENT_TYPE_97 && primaryType != WATER_TREATMENT_TYPE_98))
         return;
     Sample sample;
-    ReadResult result = ReadPlant(building, guardedTypeDescriptor, primaryType, &sample);
-    if (result != READ_OK)
+    Series* known = FindByAddress(building);
+    // The dispatcher checked position, serial, completion and demolition this tick.
+    bool reuse = !StatsSampleDue() && guardedTypeDescriptor && known && !known->missed &&
+                 known->heldDescriptor == guardedTypeDescriptor && known->treatmentKind == primaryType;
+    ReadResult result = reuse ? READ_HELD : ReadPlant(building, guardedTypeDescriptor, primaryType, &sample);
+    if (result != READ_OK && result != READ_HELD)
     {
-        Series* known = FindByAddress(building);
         if (result == READ_FAILED) InterlockedIncrement64(&g_invalidSamples);
         if (!known) { if (result == READ_FAILED) g_unidentified = 1; return; }
+        known->heldDescriptor = NULL;
         if (result == READ_DEMOLISHED) { Retire(known); return; }
         if (result == READ_NOT_A_PLANT) return; // goes stale unless it comes back
         // It is still there, but what it did this tick is not known.
@@ -1145,14 +1159,21 @@ void WaterHistoryObserveBuilding(void* building, void* guardedTypeDescriptor, in
         OpenBucket(known)->invalid = 1;
         return;
     }
-    Series* series = FindOrClaim(building, &sample);
-    if (!series) return;
+    Series* series = known;
+    if (result == READ_OK)
+    {
+        series = FindOrClaim(building, &sample);
+        if (!series) return;
+        series->held = sample;
+        series->heldDescriptor = guardedTypeDescriptor;
+    }
     series->seen = 1;
     series->missed = 0;
     if (!series->identityQueued) PushIdentityEvent(series);
     Bucket* bucket = OpenBucket(series);
     double weight = g_context.elapsedWeight;
-    if (_finite(weight) && weight > 0.0) AddInterval(bucket, &sample, weight);
+    // Integrate the held reading immediately, including the first tick after midnight.
+    if (_finite(weight) && weight > 0.0) AddInterval(bucket, &series->held, weight);
 }
 
 void WaterHistoryObserveBuildingTypeChange(void* building, int primaryType)
@@ -1177,6 +1198,7 @@ void WaterHistoryRecordUnread(void* building, int primaryType)
     }
     if (series->seen) return; // it was sampled before whatever went wrong
     InterlockedIncrement64(&g_invalidSamples);
+    series->heldDescriptor = NULL;
     series->seen = 1; // unreadable is not demolished
     series->missed = 0;
     // In a pause there was nothing to miss. A length that is not a number spoils every plant

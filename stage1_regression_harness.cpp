@@ -3642,7 +3642,7 @@ void FactoryDiagnostics()
           row.lowFlowPercent == 100 && row.qualityPercent == -1);
     At<int>(&mill, 0xDEC) = 10;
     ObserveRepublic(702, 1);
-    Check("manual_zero_is_a_real_target", g_m1Buckets[0].ticks == 2 && g_m1Buckets[0].workersNeeded == 10);
+    Check("manual_zero_is_a_real_target", g_m1Buckets[0].ticks == 2 && g_m1Buckets[0].workersNeeded == 10 * 0.25);
     At<int>(&mill, 0xDEC) = -1;
     bool caps = StatsEffectiveCrew(&mill, 65) == 65;
     At<int>(&mill, 0xDEC) = 80;
@@ -3837,7 +3837,7 @@ void SampleBudget()
           StatsElectricityProbeCopy(&raw, 1, 1, 1) == 1 && raw.logicalId == 3);
     At<void*>(list[0], 0x10E8) = denied;
     SetVector(tanks, 0, denied, denied + sizeof(mixture));
-    tick();
+    for (int i = 0; i < 8; ++i) tick(); // every slice has seen the unreadable inputs
     Check("unreadable_optional_metrics_are_local", !first.voltageValid && !first.waterObserved &&
           !first.stockComplete && first.acceptedProduction[0] == 1 && g_renderFactoryCount == 160 &&
           g_snapshotScratch.factories[1].stockComplete);

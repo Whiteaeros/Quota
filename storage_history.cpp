@@ -80,7 +80,10 @@ struct Identity
     int missedScans;
     unsigned long long signature;
     void* building;
-    const BuildingSample* sample; // this dispatch's sample, or NULL; EndDispatch only
+    const BuildingSample* sample; // NULL unless read or positively matched this tick
+    BuildingSample held; // copied state only; never dereference its game pointers
+    int mapped;
+    unsigned char bucketSlots[STORAGE_MAX_TOTAL_ENTRIES]; // indices of held resources in this day
     char definition[STORAGE_DEFINITION_CAPACITY];
 
     int bucketOpen;
@@ -659,7 +662,7 @@ static void ClearBucket(Identity* identity)
     identity->invalidSamples = 0;
     identity->resourceCount = 0;
     identity->resourceIndex.clear();
-    memset(identity->resources, 0, sizeof(identity->resources));
+    identity->mapped = 0; // resource slots are initialized as claimed
 }
 
 // Diagnostic day accounting. Increment-only, never read by collection logic.
@@ -871,7 +874,7 @@ static void PublishLiveAssociations(void)
     InterlockedIncrement(&g_liveSequence);
     g_publishedIndex.clear();
     g_liveCount = 0;
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = 0; i < g_identityCount; ++i)
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || !identity->operational || !identity->building ||
@@ -1050,6 +1053,7 @@ static BucketResource* BucketValue(Identity* identity, const ResourceSample* val
     if (identity->resourceCount >= STORAGE_MAX_TOTAL_ENTRIES) return NULL;
     identity->resourceIndex.putKey(key, identity->resourceCount);
     BucketResource* result = &identity->resources[identity->resourceCount++];
+    *result = {};
     result->key = value->key;
     result->unitKind = value->unitKind;
     CopyFixed(value->name, result->name, sizeof(result->name));
@@ -1082,13 +1086,18 @@ static void AddInterval(Identity* identity, const BuildingSample* sample, double
     ++identity->completeIntervals;
     for (int i = 0; i < sample->resourceCount; ++i)
     {
-        BucketResource* target = BucketValue(identity, &sample->resources[i]);
+        // Slots only append within a day. Resolve names once for each reading,
+        // then reuse its mapping on held ticks, even if resource order changed.
+        BucketResource* target = i < identity->mapped ? &identity->resources[identity->bucketSlots[i]]
+                                                      : BucketValue(identity, &sample->resources[i]);
         if (!target)
         {
             ++identity->invalidSamples;
             InterlockedIncrement64(&g_invalidSamples);
             return;
         }
+        if (i == identity->mapped)
+            identity->bucketSlots[identity->mapped++] = (unsigned char)(target - identity->resources);
         if (!AddProduct(target->weightedQuantity, sample->resources[i].quantity, weight,
                         &target->weightedQuantity) ||
             !AddProduct(target->weightedCapacity, sample->resources[i].capacity, weight,
@@ -1670,6 +1679,7 @@ void StorageHistoryBeginDispatch(const StorageDispatchContext* context)
     }
     AdoptIdentitySeed();
     PrepareDate(context->year, context->day);
+    for (int i = 0; i < g_identityCount; ++i) g_identities[i].sample = NULL;
     g_dispatchOpen = g_identityReady;
 }
 
@@ -1681,6 +1691,20 @@ void StorageHistoryObserveBuilding(void* building, void* guardedTypeDescriptor, 
         StorageHistoryObserveBuildingTypeChange(building, primaryType);
         return;
     }
+    if (!StatsSampleDue() && guardedTypeDescriptor)
+    {
+        int slot = g_byAddress.find(building);
+        Identity* known = slot >= 0 ? &g_identities[slot] : NULL;
+        if (known && known->operational && known->held.building == building &&
+            known->lastSeenTick == g_dispatch.observationTick - 1 &&
+            g_byAddress.next(slot) < 0)
+        {
+            known->sample = &known->held;
+            known->lastSeenTick = g_dispatch.observationTick;
+            known->missedScans = 0;
+            return;
+        }
+    }
     BuildingSample& local = g_dispatchSamples[g_dispatchCount];
     if (!ReadSample(building, guardedTypeDescriptor, &local))
     {
@@ -1688,7 +1712,10 @@ void StorageHistoryObserveBuilding(void* building, void* guardedTypeDescriptor, 
         // It cannot be read, but it is still there.
         for (int i = g_byAddress.find(building); i >= 0; i = g_byAddress.next(i))
             if (g_identities[i].building == building)
+            {
+                g_identities[i].held.building = NULL;
                 g_identities[i].lastSeenTick = g_dispatch.observationTick;
+            }
         return;
     }
     if (!local.operational)
@@ -1739,7 +1766,6 @@ void StorageHistoryEndDispatch(void)
     // The claim phase only admits operational buildings. Once no slot can
     // be reclaimed the remaining newcomers need not repeat that scan.
     g_noReclaimable = false;
-    for (int i = 0; i < g_identityCount; ++i) g_identities[i].sample = NULL;
     for (int i = 0; i < g_dispatchCount; ++i)
     {
         BuildingSample* sample = &g_dispatchSamples[i];
@@ -1748,11 +1774,14 @@ void StorageHistoryEndDispatch(void)
         Identity* identity = FindIdentity(sample, true, &replacedLogicalId);
         if (!identity) { RecordUntracked(); continue; }
         UpdateIdentity(identity, sample, replacedLogicalId);
-        identity->sample = sample;
+        identity->mapped = 0;
+        memcpy(&identity->held, sample, offsetof(BuildingSample, resources) +
+               sample->resourceCount * sizeof(ResourceSample));
+        identity->sample = &identity->held;
     }
     // An aborted walk is evidence of nothing.
     if (paused || validWeight)
-        for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+        for (int i = 0; i < g_identityCount; ++i)
         {
             Identity* identity = &g_identities[i];
             if (identity->used && identity->lastSeenTick != g_dispatch.observationTick &&
@@ -1763,7 +1792,7 @@ void StorageHistoryEndDispatch(void)
         PublishLiveAssociations();
         return;
     }
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = 0; i < g_identityCount; ++i)
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || !identity->operational || !identity->bucketOpen) continue;

@@ -93,7 +93,8 @@ struct Identity
     int missedScans;
     unsigned long long signature;
     void* building;
-    const BuildingSample* sample; // this dispatch's sample, or NULL; EndDispatch only
+    const BuildingSample* sample; // NULL unless read or positively matched this tick
+    BuildingSample held; // copied state only; never dereference its game pointers
     char definition[STORAGE_DEFINITION_CAPACITY];
 
     int bucketOpen;
@@ -470,7 +471,7 @@ static __declspec(noinline) int ProbePerson(unsigned char* person)
 static __declspec(noinline) bool ScanWaitingRaw(unsigned char* building, int* counts,
                                                int* total, int* overCap, bool lenient, FlowRaw* flow)
 {
-    counts[0] = counts[1] = counts[2] = counts[3] = 0;
+    if (counts) counts[0] = counts[1] = counts[2] = counts[3] = 0;
     if (total) *total = 0;
     if (overCap) *overCap = 0;
     unsigned char* vector = building + g_config.waitingVectorOffset;
@@ -497,6 +498,7 @@ static __declspec(noinline) bool ScanWaitingRaw(unsigned char* building, int* co
     // valid queue change just because its category breakdown is missing.
     if (flow) { flow->q = scanned; flow->valid = 1; }
     if (!StatsSampleRange(begin, (size_t)scanned * sizeof(void*))) return false;
+    if (!counts) return true; // flow only: no passenger classification between slices
     for (int i = 0; i < scanned; ++i)
     {
         unsigned char* person = *(unsigned char**)(begin + (size_t)i * sizeof(void*));
@@ -2000,6 +2002,7 @@ void StationHistoryBeginDispatch(const StationDispatchContext* context)
     }
     if (!g_identityReady) AdoptIdentitySeed();
     PrepareDate(context->year, context->day);
+    for (int i = 0; i < g_identityCount; ++i) g_identities[i].sample = NULL;
     g_dispatchOpen = g_identityReady;
 }
 
@@ -2011,6 +2014,32 @@ void StationHistoryObserveBuilding(void* building, void* guardedTypeDescriptor, 
         StationHistoryObserveBuildingTypeChange(building, primaryType);
         return;
     }
+    if (!StatsSampleDue() && guardedTypeDescriptor)
+    {
+        int slot = g_byBuilding.find(building);
+        Identity* known = slot >= 0 ? &g_identities[slot] : NULL;
+        if (known && known->operational && known->held.building == building &&
+            known->lastSeenTick == g_dispatch.observationTick - 1 &&
+            g_byBuilding.next(slot) < 0)
+        {
+            // Queue changes and boardings must balance on the very same tick.
+            if (g_config.flowEnabled)
+            {
+                FlowRaw* flow = &known->held.flow;
+                *flow = {};
+                ScanWaiting((unsigned char*)building, NULL, NULL, NULL, false, flow);
+                if (flow->valid && !g_config.servedFlowEnabled && g_config.dockedVehicleOffset)
+                {
+                    flow->phase = -1;
+                    ReadDocked((unsigned char*)building, flow);
+                }
+            }
+            known->sample = &known->held;
+            known->lastSeenTick = g_dispatch.observationTick;
+            known->missedScans = 0;
+            return;
+        }
+    }
     BuildingSample local;
     if (!ReadSample(building, guardedTypeDescriptor, &local))
     {
@@ -2018,7 +2047,10 @@ void StationHistoryObserveBuilding(void* building, void* guardedTypeDescriptor, 
         // It cannot be read, but it is still there.
         for (int i = g_byBuilding.find(building); i >= 0; i = g_byBuilding.next(i))
             if (g_identities[i].used && g_identities[i].building == building)
+            {
+                g_identities[i].held.building = NULL;
                 g_identities[i].lastSeenTick = g_dispatch.observationTick;
+            }
         return;
     }
     if (!local.operational)
@@ -2067,7 +2099,6 @@ void StationHistoryEndDispatch(void)
     bool paused = _finite(g_dispatch.elapsedWeight) && g_dispatch.elapsedWeight == 0.0;
     bool validWeight = _finite(g_dispatch.elapsedWeight) && g_dispatch.elapsedWeight > 0.0;
     g_noReclaim = false;
-    for (int i = 0; i < g_identityCount; ++i) g_identities[i].sample = NULL;
     for (int i = 0; i < g_dispatchCount; ++i)
     {
         BuildingSample* sample = &g_dispatchSamples[i];
@@ -2076,7 +2107,8 @@ void StationHistoryEndDispatch(void)
         Identity* identity = FindIdentity(sample, true, &replacedLogicalId);
         if (!identity) { RecordUntracked(); continue; }
         UpdateIdentity(identity, sample, replacedLogicalId);
-        identity->sample = sample;
+        identity->held = *sample;
+        identity->sample = &identity->held;
     }
     // An aborted walk is evidence of nothing.
     if (paused || validWeight)

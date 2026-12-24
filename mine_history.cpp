@@ -114,7 +114,9 @@ struct Identity
     MineRenderDay days[MINE_HISTORY_RENDER_DAYS];
     MineSpanRing span;
     int liveBound;
-    const Sample* sample; // this dispatch's sample, or NULL; EndDispatch only
+    bool historyDirty;
+    const Sample* sample; // NULL unless read or positively matched this tick
+    Sample held; // copied state only; never dereference its game pointers
 };
 
 // Both hold several dispatches in which every tracked mine has something to say.
@@ -322,14 +324,14 @@ static volatile LONG64 g_droppedRows;
 static volatile LONG64 g_ioErrors;
 static volatile LONG g_archiveHealthy;
 
-static_assert(MINE_HISTORY_MAX_BUILDINGS == 128, "mine building bound changed");
+static_assert(MINE_HISTORY_MAX_BUILDINGS == 256, "mine building bound changed");
 static_assert(MINE_HISTORY_MAX_BUILDINGS <= HISTORY_PERSISTENCE_MAX_IDENTITIES,
               "a full identity table must still be writable");
 static_assert((MINE_IDENTITY_EVENT_CAPACITY & (MINE_IDENTITY_EVENT_CAPACITY - 1)) == 0,
               "mine identity-event ring must be a power of two");
 static_assert((MINE_PERSISTENCE_RING_CAPACITY & (MINE_PERSISTENCE_RING_CAPACITY - 1)) == 0,
               "mine persistence ring must be a power of two");
-static_assert(sizeof(g_render) < 2 * 1024 * 1024, "mine render budget exceeded");
+static_assert(sizeof(g_render) < 4 * 1024 * 1024, "mine render budget exceeded");
 
 // --- small guarded helpers ----------------------------------------------------
 
@@ -908,6 +910,7 @@ static void PushDay(Identity* identity, const MineRenderDay* day)
         ++identity->dayCount;
     }
     identity->days[slot] = *day;
+    identity->historyDirty = true;
 }
 
 static void ClearBucket(Identity* identity)
@@ -1270,6 +1273,7 @@ static void AdoptArchiveSeed(void)
                 identity->generation != summary->generation) continue;
             identity->totalExtracted = summary->totalExtracted;
             identity->span = summary->span;
+            identity->historyDirty = true;
             identity->totalPartial = summary->totalPartial;
             identity->firstSeen = summary->firstSeen;
             identity->firstYear = summary->firstYear;
@@ -1397,14 +1401,24 @@ static void PublishRender(void)
     InterlockedIncrement(&g_renderSequence);
     g_publishedIndex.clear();
     int count = 0;
-    for (int i = 0; i < MINE_HISTORY_MAX_BUILDINGS && count < MINE_HISTORY_MAX_BUILDINGS; ++i)
+    for (int i = 0; i < g_identityCount; ++i)
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || !identity->operational || !identity->building) continue;
         if (g_publishedIndex.find(identity->building) < 0)
             g_publishedIndex.put(identity->building, count);
         MineRenderBuilding* out = &g_render[count++];
-        memset(out, 0, sizeof(*out));
+        // The span and daily tail change at day close or archive adoption,
+        // not with the live rate. A moved/reused slot always gets a full copy.
+        bool refresh = identity->historyDirty || out->building != identity->building ||
+            out->loadState != g_activeLoadState || out->logicalId != identity->logicalId ||
+            out->generation != identity->generation;
+        out->totalExtracted = identity->totalExtracted;
+        out->lastRate = identity->lastRate;
+        out->totalPartial = identity->totalPartial;
+        if (!refresh && out->unitKind == identity->unitKind && out->maxRate == identity->maxRate &&
+            out->firstYear == identity->firstYear && out->firstDay == identity->firstDay) continue;
+        identity->historyDirty = false;
         out->building = identity->building;
         out->loadState = g_activeLoadState;
         out->logicalId = identity->logicalId;
@@ -1413,10 +1427,7 @@ static void PublishRender(void)
         out->unitKind = identity->unitKind;
         out->firstYear = identity->firstYear;
         out->firstDay = identity->firstDay;
-        out->totalPartial = identity->totalPartial;
         out->maxRate = identity->maxRate;
-        out->totalExtracted = identity->totalExtracted;
-        out->lastRate = identity->lastRate;
         _snprintf_s(out->displayId, sizeof(out->displayId), _TRUNCATE, "M%04d",
                     identity->logicalId);
         CopyFixed(identity->definition, out->definition, sizeof(out->definition));
@@ -2135,6 +2146,8 @@ void MineHistoryBeginDispatch(const MineDispatchContext* context)
     AdoptArchiveSeed();
     if (!g_identityReady || !g_archiveReady) return;
     PrepareDate(context->year, context->day);
+    for (int i = 0; i < g_identityCount; ++i) g_identities[i].sample = NULL;
+    g_liveCount = 0;
     g_dispatchOpen = 1;
 }
 
@@ -2146,13 +2159,31 @@ void MineHistoryObserveBuilding(void* building, void* guardedTypeDescriptor, int
         MineHistoryObserveBuildingTypeChange(building, primaryType);
         return;
     }
+    if (!StatsSampleDue() && guardedTypeDescriptor)
+    {
+        int slot = g_byAddress.find(building);
+        Identity* known = slot >= 0 ? &g_identities[slot] : NULL;
+        if (known && known->operational && known->held.building == building &&
+            known->lastSeenTick == g_dispatch.observationTick - 1 &&
+            g_byAddress.next(slot) < 0)
+        {
+            ++g_liveCount;
+            known->sample = &known->held;
+            known->lastSeenTick = g_dispatch.observationTick;
+            known->missedScans = 0;
+            return;
+        }
+    }
     Sample local;
     if (!ReadSample(building, guardedTypeDescriptor, primaryType, &local))
     {
         // It cannot be read, but it is still there.
         for (int i = g_byAddress.find(building); i >= 0; i = g_byAddress.next(i))
             if (g_identities[i].building == building)
+            {
+                g_identities[i].held.building = NULL;
                 g_identities[i].lastSeenTick = g_dispatch.observationTick;
+            }
         return;
     }
 
@@ -2225,26 +2256,26 @@ void MineHistoryEndDispatch(void)
     // The claim phase only admits operational buildings. Once no slot can
     // be reclaimed the remaining newcomers need not repeat that scan.
     g_noReclaimable = false;
-    for (int i = 0; i < g_identityCount; ++i) g_identities[i].sample = NULL;
     for (int i = 0; i < g_dispatchCount; ++i)
     {
         int replacedLogicalId = 0;
         Identity* identity = FindIdentity(&g_samples[i], true, &replacedLogicalId);
         if (!identity) { RecordUntracked(); continue; }
         UpdateIdentity(identity, &g_samples[i], replacedLogicalId);
-        identity->sample = &g_samples[i];
+        identity->held = g_samples[i];
+        identity->sample = &identity->held;
     }
-    g_liveCount = g_dispatchCount;
+    g_liveCount += g_dispatchCount;
     // An aborted walk is evidence of nothing.
     if (paused || validWeight)
-        for (int i = 0; i < MINE_HISTORY_MAX_BUILDINGS; ++i)
+        for (int i = 0; i < g_identityCount; ++i)
         {
             Identity* identity = &g_identities[i];
             if (identity->used && identity->lastSeenTick != g_dispatch.observationTick &&
                 identity->missedScans < MINE_IDENTITY_STALE_TICKS) ++identity->missedScans;
         }
     if (paused || !validDate) { PublishRender(); return; }
-    for (int i = 0; i < MINE_HISTORY_MAX_BUILDINGS; ++i)
+    for (int i = 0; i < g_identityCount; ++i)
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || !identity->operational || !identity->bucketOpen) continue;

@@ -75,13 +75,18 @@ template<unsigned Capacity> struct StatsIndex
 
 // Simulation thread only. A building can be in several collectors (e.g.
 // distribution + tickets). One bit per dedicated lane, then a count of the
-// generic lanes. At most 9*256 generic + 256+256+128+64+32 dedicated addresses.
+// generic lanes. Allow 9 lanes of up to 1024 plus the dedicated collectors.
 enum StatsTracker
 {
     STATS_TRACK_STORAGE = 1, STATS_TRACK_STATION = 2, STATS_TRACK_MINE = 4,
     STATS_TRACK_HEAT = 8, STATS_TRACK_WATER = 16, STATS_TRACK_PANEL = 32
 };
-inline StatsIndex<4096> g_statsTracked;
+inline StatsIndex<16384> g_statsTracked;
+
+// Sim thread: only the heavy state scan is sliced. The dispatcher still
+// observes membership, time and transactional flows on every tick.
+inline bool g_statsSampleDue = true;
+inline bool StatsSampleDue() { return g_statsSampleDue; }
 
 template<unsigned Capacity, StatsTracker Owner = STATS_TRACK_PANEL>
 struct StatsTrackedIndex : StatsIndex<Capacity>

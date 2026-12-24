@@ -14,7 +14,6 @@
 
 #include "tsm_abi.h"
 #include "stats_render.h"
-#include "stats_perf.h"
 #include "stats_sample_range.h"
 #include "stats_index.h"
 #include "stats_font_bounds.h"
@@ -811,7 +810,18 @@ void StatsRenderPublishFactories(const StatsRenderFactoryRef* factories, int cou
     RenderFactorySnapshot* slot = &g_factorySnapshots[index];
     InterlockedIncrement(&slot->sequence);
     slot->count = count;
-    if (count) memcpy(slot->factories, factories, sizeof(*factories) * count);
+    // A typical factory has one output and a few inputs. Copy only the
+    // populated prefix of each array, never all 32 descriptor slots.
+    for (int i = 0; i < count; ++i)
+    {
+        const StatsRenderFactoryRef& src = factories[i];
+        StatsRenderFactoryRef& dst = slot->factories[i];
+        if ((unsigned)src.outputCount > STATS_RENDER_METRIC_CAPACITY ||
+            (unsigned)src.inputCount > STATS_RENDER_METRIC_CAPACITY) { dst = src; continue; }
+        memcpy(&dst, &src, offsetof(StatsRenderFactoryRef, outputs) + src.outputCount * sizeof(src.outputs[0]));
+        memcpy(dst.inputs, src.inputs, src.inputCount * sizeof(src.inputs[0]));
+        dst.liveWater = src.liveWater;
+    }
     slot->byBuilding.clear();
     // The earliest entry wins, just as in the former forward scan.
     for (int i = count - 1; i >= 0; --i) slot->byBuilding.put(factories[i].building, i);
@@ -9279,9 +9289,7 @@ static __declspec(noinline) void DrawUniversalPanel(void* game, void* window)
     }
     if (building && PanelFamilyLane(family))
     {
-        const auto start = StatsPerfNow();
         DrawFamilyGuarded(game, (unsigned char*)window, family, building, type);
-        StatsPerfRender(start);
     }
 }
 
@@ -9574,9 +9582,7 @@ static void DrawFactoryPanel(void* game, void* window)
 static void FactoryPanelHook(void* game, void* window, void* p3)
 {
     g_originalFactoryPanel(game, window, p3);
-    const auto start = StatsPerfNow();
     DrawFactoryPanel(game, window);
-    StatsPerfRender(start);
 }
 
 // --- The widest panel observer ------------------------------------------------

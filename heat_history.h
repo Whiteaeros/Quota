@@ -8,7 +8,7 @@
 
 struct TsmHost;
 
-#define HEAT_HISTORY_MAX_BUILDINGS 32
+#define HEAT_HISTORY_MAX_BUILDINGS 128
 // The DAILY tail: the most recent 64 days at one-day resolution, which holds this month and
 // the last one whole. See STORAGE_RENDER_DAYS.
 #define HEAT_HISTORY_RENDER_DAYS 64

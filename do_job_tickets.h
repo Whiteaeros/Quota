@@ -7,8 +7,9 @@
 // It is all observed. The game writes no such record, and what the office will do next is not
 // asked. A trip is a vehicle seen standing in its office, then out, then in its office again. When it
 // leaves, its job is read from its own stops (PF_V_STOPS_BEGIN): where it is to load and where to
-// unload. While it is out its cargo is looked at on every tick. Back home it counts if
-//   - every tick of it was seen, from the first out of the office to the last,
+// unload. While it is out its cargo is looked at on every office sample. Changes between
+// samples can go unseen. Back home it counts if
+//   - every scheduled look at it succeeded, from the first out of the office to the last,
 //   - it carried one good only, and no refuse, which is a mix,
 //   - its stops never named another source while it loaded, nor another destination while it carried
 //     anything (stops the game has taken away say nothing), and

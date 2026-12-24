@@ -74,14 +74,15 @@ struct M1Bucket
     int year;
     int day;
     double workersNeeded; // sum of targets, not the first setting of the day
-    int waterTicks;
-    int waterLowTicks;
-    int waterQualityTicks;
+    double waterWeight;
+    double waterLowWeight;
+    double waterQualityWeight;
     double waterQualitySum;
     int ticks;
-    int poweredTicks;
-    int powerObservedTicks;
-    int wasteFullTicks;
+    double poweredWeight;
+    double powerObservedWeight;
+    double stateWeight;
+    double wasteFullWeight;
     int partial;
     double workers;
     double factor;
@@ -103,9 +104,9 @@ struct M1Bucket
     M1MetricValue acceptedOutputs[MAX_RECIPES];
     M1MetricValue acceptedInputs[MAX_RECIPES];
     M1MetricValue stockInputs[MAX_RECIPES];
-    int stockInputSamples[MAX_RECIPES];
+    double stockInputWeight[MAX_RECIPES];
     M1MetricValue stockOutputs[MAX_RECIPES];
-    int stockOutputSamples[MAX_RECIPES];
+    double stockOutputWeight[MAX_RECIPES];
     char definition[DEFINITION_NAME_CAPACITY];
 };
 
@@ -898,12 +899,12 @@ static void M1ConsumeRenderHistory(LONG64 loadState)
 
 static float M1WaterLowPercent(const M1Bucket* b)
 {
-    return b->waterTicks ? (float)(b->waterLowTicks * 100.0 / b->waterTicks) : -1.0f;
+    return b->waterWeight ? (float)(b->waterLowWeight * 100.0 / b->waterWeight) : -1.0f;
 }
 
 static float M1WaterQualityPercent(const M1Bucket* b)
 {
-    return b->waterQualityTicks ? (float)(b->waterQualitySum / b->waterQualityTicks) : -1.0f;
+    return b->waterQualityWeight ? (float)(b->waterQualitySum / b->waterQualityWeight) : -1.0f;
 }
 
 // A closed bucket as the renderer wants it: its averages and what they are of.
@@ -975,8 +976,8 @@ static void M1BuildFrame(const M1Bucket* bucket, LONG64 loadState, const char* e
             {
                 int index = frame.stockInputCount++;
                 frame.stockInputs[index].descriptorSlot = (unsigned char)slot;
-                double stockDivisor = bucket->stockInputSamples[i] > 0
-                    ? (double)bucket->stockInputSamples[i] : 1.0;
+                double stockDivisor = bucket->stockInputWeight[i] > 0
+                    ? (double)bucket->stockInputWeight[i] : 1.0;
                 frame.stockInputs[index].quantity =
                     (float)(bucket->stockInputs[i].quantity / stockDivisor);
                 break;
@@ -987,8 +988,8 @@ static void M1BuildFrame(const M1Bucket* bucket, LONG64 loadState, const char* e
             {
                 int index = frame.stockOutputCount++;
                 frame.stockOutputs[index].descriptorSlot = (unsigned char)slot;
-                double stockDivisor = bucket->stockOutputSamples[i] > 0
-                    ? (double)bucket->stockOutputSamples[i] : 1.0;
+                double stockDivisor = bucket->stockOutputWeight[i] > 0
+                    ? (double)bucket->stockOutputWeight[i] : 1.0;
                 frame.stockOutputs[index].quantity =
                     (float)(bucket->stockOutputs[i].quantity / stockDivisor);
                 frame.stockOutputs[index].capacity =
@@ -1001,20 +1002,20 @@ static void M1BuildFrame(const M1Bucket* bucket, LONG64 loadState, const char* e
         factory.primaryOutputKey = factory.outputs[0].resourceKey;
         factory.primaryOutputUnit = factory.outputs[0].unitKind;
     }
-    double divisor = bucket->ticks > 0 ? (double)bucket->ticks : 1.0;
+    double divisor = bucket->stateWeight > 0 ? bucket->stateWeight : 1.0;
     frame.workers = (float)(bucket->workers / divisor);
     frame.workersNeeded = (float)(bucket->workersNeeded / divisor);
-    if (bucket->waterTicks)
+    if (bucket->waterWeight)
     {
         frame.waterDays = 1;
         frame.waterLowFlowPercent = M1WaterLowPercent(bucket);
-        frame.qualityDays = bucket->waterQualityTicks ? 1 : 0;
+        frame.qualityDays = bucket->waterQualityWeight ? 1 : 0;
         frame.waterQualityPercent = M1WaterQualityPercent(bucket);
     }
     frame.factor = (float)(bucket->factor / divisor);
-    frame.wasteFullPercent = (float)(bucket->wasteFullTicks * 100.0 / divisor);
-    frame.powerAvailability = bucket->powerObservedTicks > 0
-        ? (float)(bucket->poweredTicks * 100.0 / bucket->powerObservedTicks) : -1.0f;
+    frame.wasteFullPercent = (float)(bucket->wasteFullWeight * 100.0 / divisor);
+    frame.powerAvailability = bucket->powerObservedWeight > 0
+        ? (float)(bucket->poweredWeight * 100.0 / bucket->powerObservedWeight) : -1.0f;
     frame.auxiliaryElectricity = bucket->auxiliaryElectricityObserved
         ? (float)bucket->auxiliaryElectricity : -1.0f;
 }
@@ -1169,13 +1170,13 @@ static void M1AddMetric(M1MetricValue* values, int* count,
     (*count)++;
 }
 
-static void M1AddStockMetric(M1Bucket* bucket, const RecipeSample* recipe, double quantity)
+static void M1AddStockMetric(M1Bucket* bucket, const RecipeSample* recipe, double quantity, double weight)
 {
     for (int i = 0; i < bucket->stockInputCount; i++)
         if (bucket->stockInputs[i].resourceKey == recipe->resourceKey)
         {
             bucket->stockInputs[i].quantity += quantity;
-            bucket->stockInputSamples[i]++;
+            bucket->stockInputWeight[i] += weight;
             return;
         }
     if (bucket->stockInputCount >= MAX_RECIPES) return;
@@ -1184,20 +1185,20 @@ static void M1AddStockMetric(M1Bucket* bucket, const RecipeSample* recipe, doubl
     bucket->stockInputs[index].resourceKey = recipe->resourceKey;
     bucket->stockInputs[index].unitKind = recipe->unitKind;
     bucket->stockInputs[index].quantity = quantity;
-    bucket->stockInputSamples[index] = 1;
+    bucket->stockInputWeight[index] = weight;
     strcpy_s(bucket->stockInputs[index].resourceName,
              sizeof(bucket->stockInputs[index].resourceName), recipe->resourceName);
 }
 
 static void M1AddOutputStockMetric(M1Bucket* bucket, const RecipeSample* recipe,
-                                   double quantity, double capacity)
+                                   double quantity, double capacity, double weight)
 {
     for (int i = 0; i < bucket->stockOutputCount; i++)
         if (bucket->stockOutputs[i].resourceKey == recipe->resourceKey)
         {
             bucket->stockOutputs[i].quantity += quantity;
             bucket->stockOutputs[i].capacity += capacity;
-            bucket->stockOutputSamples[i]++;
+            bucket->stockOutputWeight[i] += weight;
             return;
         }
     if (bucket->stockOutputCount >= MAX_RECIPES) return;
@@ -1207,7 +1208,7 @@ static void M1AddOutputStockMetric(M1Bucket* bucket, const RecipeSample* recipe,
     bucket->stockOutputs[index].unitKind = recipe->unitKind;
     bucket->stockOutputs[index].quantity = quantity;
     bucket->stockOutputs[index].capacity = capacity;
-    bucket->stockOutputSamples[index] = 1;
+    bucket->stockOutputWeight[index] = weight;
     strcpy_s(bucket->stockOutputs[index].resourceName,
              sizeof(bucket->stockOutputs[index].resourceName), recipe->resourceName);
 }
@@ -1246,11 +1247,12 @@ static M1Bucket* M1Accumulate(const FactorySample* sample, double tickScale)
     M1Bucket* bucket = M1BucketFor(sample);
     if (!bucket) return NULL;
     bucket->ticks++;
-    if (sample->stockComplete && sample->wasteFull) ++bucket->wasteFullTicks;
+    bucket->stateWeight += tickScale;
+    if (sample->stockComplete && sample->wasteFull) bucket->wasteFullWeight += tickScale;
     if (sample->voltageValid)
     {
-        bucket->powerObservedTicks++;
-        if (sample->voltage >= 0.1f) bucket->poweredTicks++;
+        bucket->powerObservedWeight += tickScale;
+        if (sample->voltage >= 0.1f) bucket->poweredWeight += tickScale;
     }
     InterlockedIncrement64(&g_m1IntegratedTicks);
     if (!sample->transactionComplete)
@@ -1258,20 +1260,20 @@ static M1Bucket* M1Accumulate(const FactorySample* sample, double tickScale)
         bucket->acceptedIncomplete = 1;
         bucket->acceptedOutputCount = bucket->acceptedInputCount = 0;
     }
-    bucket->workers += sample->workers;
-    bucket->workersNeeded += sample->workersNeeded;
+    bucket->workers += sample->workers * tickScale;
+    bucket->workersNeeded += sample->workersNeeded * tickScale;
     if (sample->waterObserved)
     {
-        ++bucket->waterTicks;
-        if (sample->waterLow) ++bucket->waterLowTicks;
+        bucket->waterWeight += tickScale;
+        if (sample->waterLow) bucket->waterLowWeight += tickScale;
         if (sample->waterQualityObserved)
         {
-            ++bucket->waterQualityTicks;
-            bucket->waterQualitySum += sample->waterQualityPercent;
+            bucket->waterQualityWeight += tickScale;
+            bucket->waterQualitySum += sample->waterQualityPercent * tickScale;
         }
     }
-    bucket->factor += sample->factor;
-    bucket->completion += sample->completion;
+    bucket->factor += sample->factor * tickScale;
+    bucket->completion += sample->completion * tickScale;
     for (int i = 0; i < sample->productionCount; i++)
         if (sample->production[i].resourceKey)
             M1AddMetric(bucket->outputs, &bucket->outputCount, &sample->production[i],
@@ -1295,11 +1297,11 @@ static M1Bucket* M1Accumulate(const FactorySample* sample, double tickScale)
     {
         for (int i = 0; i < sample->consumptionCount; i++)
             if (sample->consumption[i].resourceKey && sample->stockObserved[i])
-                M1AddStockMetric(bucket, &sample->consumption[i], sample->inputStock[i]);
+                M1AddStockMetric(bucket, &sample->consumption[i], sample->inputStock[i] * tickScale, tickScale);
         for (int i = 0; i < sample->productionCount; i++)
             if (sample->production[i].resourceKey && sample->outputStockObserved[i])
                 M1AddOutputStockMetric(bucket, &sample->production[i],
-                                       sample->outputStock[i], sample->outputStockCapacity[i]);
+                                       sample->outputStock[i] * tickScale, sample->outputStockCapacity[i] * tickScale, tickScale);
     }
     return bucket;
 }
@@ -1380,8 +1382,8 @@ static int M1FormatRow(const M1ClosedRow* row, char (&line)[8192])
     }
     for (int i = 0; ok && i < b->stockInputCount; i++)
     {
-        double divisor = b->stockInputSamples[i] > 0
-            ? (double)b->stockInputSamples[i] : 1.0;
+        double divisor = b->stockInputWeight[i] > 0
+            ? (double)b->stockInputWeight[i] : 1.0;
         int wrote = _snprintf_s(line + used, sizeof(line) - used, _TRUNCATE,
                                 "%s\"%s\":%.9g", i ? "," : "",
                                 b->stockInputs[i].resourceName,
@@ -1396,8 +1398,8 @@ static int M1FormatRow(const M1ClosedRow* row, char (&line)[8192])
     }
     for (int i = 0; ok && i < b->stockOutputCount; i++)
     {
-        double divisor = b->stockOutputSamples[i] > 0
-            ? (double)b->stockOutputSamples[i] : 1.0;
+        double divisor = b->stockOutputWeight[i] > 0
+            ? (double)b->stockOutputWeight[i] : 1.0;
         int wrote = _snprintf_s(line + used, sizeof(line) - used, _TRUNCATE,
                                 "%s\"%s\":%.9g", i ? "," : "",
                                 b->stockOutputs[i].resourceName,
@@ -1412,8 +1414,8 @@ static int M1FormatRow(const M1ClosedRow* row, char (&line)[8192])
     }
     for (int i = 0; ok && i < b->stockOutputCount; i++)
     {
-        double divisor = b->stockOutputSamples[i] > 0
-            ? (double)b->stockOutputSamples[i] : 1.0;
+        double divisor = b->stockOutputWeight[i] > 0
+            ? (double)b->stockOutputWeight[i] : 1.0;
         int wrote = _snprintf_s(line + used, sizeof(line) - used, _TRUNCATE,
                                 "%s\"%s\":%.9g", i ? "," : "",
                                 b->stockOutputs[i].resourceName,
@@ -1422,19 +1424,20 @@ static int M1FormatRow(const M1ClosedRow* row, char (&line)[8192])
     }
     if (ok)
     {
-        double divisor = b->ticks > 0 ? (double)b->ticks : 1.0;
+        double divisor = b->stateWeight > 0 ? b->stateWeight : 1.0;
         char water[112] = {};
-        if (b->waterTicks && _snprintf_s(water, sizeof(water), _TRUNCATE,
+        if (b->waterWeight && _snprintf_s(water, sizeof(water), _TRUNCATE,
             ",\"water_low_pct\":%.9g,\"water_quality_pct\":%.9g",
             M1WaterLowPercent(b), M1WaterQualityPercent(b)) < 0) ok = false;
         int wrote = _snprintf_s(line + used, sizeof(line) - used, _TRUNCATE,
             "},\"workers\":%.6g,\"workers_needed\":%.9g,\"factor\":%.9g,\"power_availability\":%.9g,\"aux_electricity\":%.9g,\"completion\":%.9g,\"ticks\":%d,\"waste_full_ticks\":%d%s,\"partial\":%s}\r\n",
             b->workers / divisor, b->workersNeeded / divisor, b->factor / divisor,
-            b->powerObservedTicks > 0
-                ? b->poweredTicks * 100.0 / b->powerObservedTicks : -1.0,
+            b->powerObservedWeight > 0
+                ? b->poweredWeight * 100.0 / b->powerObservedWeight : -1.0,
             b->auxiliaryElectricityObserved ? b->auxiliaryElectricity : -1.0,
             b->completion / divisor,
-            b->ticks, b->wasteFullTicks, water, b->partial ? "true" : "false");
+            // Schema 5 stores this fraction as a whole number of equivalent ticks.
+            b->ticks, (int)(b->wasteFullWeight / divisor * b->ticks + 0.5), water, b->partial ? "true" : "false");
         if (wrote < 0) ok = false; else used += wrote;
     }
     return ok ? used : 0;

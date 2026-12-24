@@ -8,7 +8,7 @@
 
 // The largest identity table any lane keeps. Each lane still passes its own
 // capacity; this only bounds what SaveSidecar will agree to write.
-#define HISTORY_PERSISTENCE_MAX_IDENTITIES 256
+#define HISTORY_PERSISTENCE_MAX_IDENTITIES 1024
 #define HISTORY_PERSISTENCE_MAX_LOGICAL_ID 9999
 // Rows must stay below this and tables below twice it. Both are far past anything a
 // republic reaches, and leave a generation read from disk room to be incremented.

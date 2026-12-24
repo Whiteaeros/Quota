@@ -11,7 +11,6 @@
 
 #include "tsm_abi.h"
 #include "stats_render.h"
-#include "stats_perf.h"
 #include "stats_sample_range.h"
 #include "storage_history.h"
 #include "storage_render.h"
@@ -189,7 +188,6 @@ static void StoragePanelHook(void* game, void* window)
         RejectStorageHook(0x020, "shared_render_thread_owner");
         return;
     }
-    const auto start = StatsPerfNow();
     __try { DrawPanel(game, window); }
     __except (g_host->faultFilter("stats storage shared chart", GetExceptionInformation()))
     {
@@ -197,7 +195,6 @@ static void StoragePanelHook(void* game, void* window)
         InterlockedExchange(&g_renderEnabled, 0);
         g_host->log("stats storage shared chart disabled after a fault; vanilla UI remains active");
     }
-    StatsPerfRender(start);
 }
 
 void StorageRenderInit(const TsmHost* host, unsigned char* exeBase,

@@ -18,6 +18,7 @@
 
 namespace
 {
+constexpr int kOffices = PANEL_ROAD_OFFICES + PANEL_RAIL_OFFICES;
 #define JOB_STOP_LIMIT 64
 #define JOB_GOOD_PREFIX "tons:"
 #define JOB_SEPARATOR '|'
@@ -51,6 +52,7 @@ struct Annex
 {
     DoJobTicket tickets[JOB_TICKETS_PER_OFFICE]; // the published prefix
     int count, pendingCount;
+    unsigned long long instance; // simulation only; a reused office address starts new trips
     Pending pending[2 * JOB_TICKETS_PER_OFFICE];
     // Bounded like the ticket list. Only the count needs this set of fingerprints;
     // totals, latest source and archive rows always use the full anchors.
@@ -67,7 +69,7 @@ enum Phase
 struct Trip
 {
     const void* vehicle;
-    const void* office;
+    unsigned long long office;
     Phase phase;
     int seen; // whether lastSeen is valid (dispatch zero is a real dispatch)
     unsigned long long lastSeen;
@@ -88,6 +90,9 @@ BuildingLane* g_lane;
 Trip* g_trips; // JOB_VEHICLES of them
 int g_tripCount;
 StatsIndex<JOB_VEHICLES> g_vehicles;
+unsigned long long g_nextInstance;
+StatsIndex<kOffices> g_heldOffices; // office instances intentionally not polled this tick
+bool g_anyHeld;
 int g_seenCount;
 unsigned long long g_dispatch;
 LaneDispatchContext g_context;
@@ -297,7 +302,7 @@ size_t TicketBytes(const void* annex)
 }
 const LaneSpec kSpec = {
     "job_tickets", "job_tickets", "J", "__job_tickets_lineage_", "JOBSLINE1\n", "JOBSOWN1\n", "JOBSID1",
-    LANE_MAX_BUILDINGS, 2, kMetrics, IsOffice, JobRow, 0, 0, sizeof(Annex), AnnexRow, sizeof(Annex::tickets), TicketBytes };
+    kOffices, 2, kMetrics, IsOffice, JobRow, 0, 0, sizeof(Annex), AnnexRow, sizeof(Annex::tickets), TicketBytes };
 bool JobRow(const HistoryPersistenceRow* row) { return LaneRowIsValid(&kSpec, row) || AnnexRow(NULL, row); }
 
 // --- Vehicles -------------------------------------------------------------------------------------------
@@ -308,7 +313,7 @@ Trip* FindTrip(const void* vehicle)
     return slot >= 0 ? &g_trips[slot] : NULL;
 }
 
-Trip* AddVehicle(const void* vehicle, const void* office)
+Trip* AddVehicle(const void* vehicle, unsigned long long office)
 {
     if (g_tripCount >= JOB_VEHICLES)
     {
@@ -325,18 +330,27 @@ Trip* AddVehicle(const void* vehicle, const void* office)
 
 void ForgetVehicles(bool onlyUnseen)
 {
-    if (!onlyUnseen || !g_seenCount)
+    if (!onlyUnseen || (!g_seenCount && !g_anyHeld))
     {
         if (g_tripCount) g_vehicles.clear();
         g_tripCount = 0;
         return;
     }
     if (g_seenCount == g_tripCount) return;
+    const double elapsed = g_context.elapsedWeight < 0.0 ? NAN : g_context.elapsedWeight;
     // Trips are followed in game-list order, not slot order. Move one tail
     // record per removal rather than compacting and reindexing the whole fleet.
     for (int i = 0; i < g_tripCount; )
     {
         if (g_trips[i].seen && g_trips[i].lastSeen == g_dispatch) { ++i; continue; }
+        // The held office day and its trips cover exactly the same elapsed
+        // time. Removed, unread and genuinely missed offices never get here.
+        if (g_anyHeld && g_heldOffices.findKey(g_trips[i].office) >= 0)
+        {
+            if (g_trips[i].phase == PHASE_OUT) g_trips[i].workdays += elapsed;
+            ++i;
+            continue;
+        }
         g_vehicles.erase(g_trips[i].vehicle);
         if (i == --g_tripCount) break;
         g_trips[i] = g_trips[g_tripCount];
@@ -551,6 +565,8 @@ void DoJobTicketsBeginDispatch(const LaneDispatchContext* context)
     // visiting every record once to reset it and again to check for absences.
     g_dispatch = g_tripCount ? g_dispatch + 1 : 0;
     g_seenCount = 0;
+    if (g_anyHeld) g_heldOffices.clear();
+    g_anyHeld = false;
     LaneBeginDispatch(g_lane, context);
     if (LaneOpen(g_lane)) InterlockedExchange64(&g_today, (long long)context->year * 365 + context->day);
 }
@@ -558,27 +574,37 @@ void DoJobTicketsBeginDispatch(const LaneDispatchContext* context)
 void DoJobTicketsObserve(void* building, void* typeDescriptor, int type)
 {
     if (!g_enabled) return;
-    if (!IsOffice(type)) { LaneObserveOther(g_lane, building); return; }
+    if (!IsOffice(type)) { if (StatsSampleDue()) LaneObserveOther(g_lane, building); return; }
     if (!LaneOpen(g_lane)) return;
     static LaneSample sample; // simulation thread only
     const PanelVehicle* vehicles = NULL;
     bool loadsKnown = false;
     int count = 0, out = 0;
-    LaneOutcome outcome = PanelTicketOffice(building, typeDescriptor, type, &sample, &vehicles,
-                                            &count, &out, &loadsKnown);
-    if (outcome == LANE_SAMPLED)
+    LaneSample* held = StatsSampleDue() ? NULL : LaneHeldSample(g_lane, building, type);
+    LaneOutcome outcome = held ? LANE_SAMPLED :
+        PanelTicketOffice(building, typeDescriptor, type, &sample, &vehicles, &count, &out, &loadsKnown);
+    if (!held && outcome == LANE_SAMPLED)
     {
         sample.values[0] = { (double)count, 0.0, true };
         sample.values[1] = { (double)out, (double)count, true };
     }
-    LaneObserve(g_lane, building, outcome, &sample);
+    LaneObserve(g_lane, building, outcome, held ? held : &sample);
     if (outcome != LANE_SAMPLED) return; // its vehicles were not seen on this tick
+    Annex* annex = (Annex*)LaneAnnex(g_lane, building);
+    if (!annex) return;
+    if (!annex->instance) annex->instance = ++g_nextInstance;
     FlushDays(building); // before a trip that ends now begins the new day of its ticket
+    if (held)
+    {
+        g_heldOffices.putKey(annex->instance, 1);
+        g_anyHeld = true;
+        return;
+    }
     for (int i = 0; i < count; ++i)
     {
         Trip* trip = FindTrip(vehicles[i].vehicle);
-        if (!trip && !(trip = AddVehicle(vehicles[i].vehicle, building))) continue;
-        if (trip->office != building) { trip->office = building; trip->phase = PHASE_LOST; }
+        if (!trip && !(trip = AddVehicle(vehicles[i].vehicle, annex->instance))) continue;
+        if (trip->office != annex->instance) { trip->office = annex->instance; trip->phase = PHASE_LOST; }
         const bool read = TryFollow(trip, building, type, vehicles[i], loadsKnown);
         if (!trip->seen || trip->lastSeen != g_dispatch) ++g_seenCount;
         trip->lastSeen = g_dispatch;
@@ -637,10 +663,10 @@ int DoJobTicketsListActive(DoJobTicketSummary* out, int maxOut)
     if (!g_enabled || !out || maxOut < 1) return 0;
     static SRWLOCK lock = SRWLOCK_INIT;
     static DoJobTicketSnapshot office;
-    void* buildings[LANE_MAX_BUILDINGS];
+    void* buildings[kOffices];
     int count = 0;
     AcquireSRWLockExclusive(&lock);
-    const int listed = LaneListBuildings(g_lane, buildings, LANE_MAX_BUILDINGS);
+    const int listed = LaneListBuildings(g_lane, buildings, kOffices);
     for (int i = 0; i < listed && count < maxOut; ++i)
     {
         if (!DoJobTicketsCopySnapshot(buildings[i], &office) || !office.ticketCount) continue;

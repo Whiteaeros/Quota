@@ -42,7 +42,7 @@ struct Stock { double quantity, capacity; bool found; };
 
 // One simulation walk, shared by heat and power. These addresses are only keys;
 // neither the graph nor a division of physical stock belongs in the archive.
-const int MAX_PLANTS = 64 + 32; // power lane + HEAT_HISTORY_MAX_BUILDINGS
+const int MAX_PLANTS = 128 + 128; // power lane + HEAT_HISTORY_MAX_BUILDINGS
 struct Plant
 {
     const void* building;
@@ -77,6 +77,47 @@ struct FuelWalk
     }
 };
 inline FuelWalk walk; // reset by PanelFamiliesBeginDispatch, finished after HeatHistoryEndDispatch
+
+// Before sorting, a plant's draws are contiguous. Keep their values and keys,
+// not links into game memory. Recompute burn and contention on the new walk.
+struct HeldSupply
+{
+    StatsIndex<MAX_PLANTS> index;
+    struct { double local; int first, end; } plants[MAX_PLANTS];
+    Draw draws[MAX_PLANTS * MAX_PORTS];
+};
+inline HeldSupply held;
+
+inline void Remember()
+{
+    held.index.clear();
+    int end = 0;
+    for (int i = 0; i < walk.count; ++i)
+    {
+        Plant& plant = walk.plants[i];
+        int first = end;
+        while (end < walk.used && walk.draws[end].plant == &plant) ++end;
+        held.index.put(plant.building, i);
+        held.plants[i] = { plant.local, first, end };
+    }
+    memcpy(held.draws, walk.draws, walk.used * sizeof(Draw));
+}
+
+inline void Replay(const void* building)
+{
+    int i = held.index.find(building);
+    if (i < 0 || walk.count >= MAX_PLANTS || walk.Find(building)) return;
+    const auto& supply = held.plants[i];
+    walk.index.put(building, walk.count);
+    Plant* plant = &walk.plants[walk.count++];
+    *plant = { building, supply.local };
+    for (int j = supply.first; j < supply.end; ++j)
+    {
+        Draw& draw = walk.draws[walk.used++];
+        draw = held.draws[j];
+        draw.plant = plant;
+    }
+}
 
 // As in the panel, an idle day is a zero; an unmeasured day is not.
 template<class History, class Burn>

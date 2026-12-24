@@ -44,8 +44,8 @@
 // A container stand does nothing itself. Buildings connected to it (building+0x1140) add their
 // waste to its containers (0x1B21D5, 0x1B2626), beyond their size if there is no room anywhere
 // (0x1B2501). Vehicles take it away (0x444F10). None brings any: unloading passes over every
-// container, small or big (0x6C1624). So what is added to a stand between two ticks is new waste.
-// What is added and taken within ONE tick cancels out, in both numbers alike. A vehicle loads over
+// container, small or big (0x6C1624). So what is added to a stand between two samples is new waste.
+// What is added and taken between samples cancels out, in both numbers alike. A vehicle loads over
 // many ticks, and whatever arrives in that time is missing from both.
 //
 // Technical services have no assignments. They serve whatever stands in their working range
@@ -88,6 +88,11 @@
 #define PF_TRASH_STAND 105
 #define PF_TECHNICAL 49
 #define PF_CONSTRUCTION 12
+
+// Also bound the live detail frames and the combined job-ticket lane.
+#define PANEL_ROAD_OFFICES 256
+#define PANEL_RAIL_OFFICES 128
+#define PANEL_TECHNICAL_OFFICES 128
 
 // Building. The simulation skips one with a rebuild job or the byte at +0x1198 set, and the
 // window renderer gives both another panel.
@@ -271,7 +276,7 @@ enum
 
 enum
 {
-    STAND_GENERATED = 0,   // t per workday; from one tick to the next, see LaneSpec::levelAdded
+    STAND_GENERATED = 0,   // t per workday; between samples, see LaneSpec::levelAdded
     STAND_COLLECTED,
     STAND_STORED,          // t, of what all its containers are made for; it can be more
     STAND_FULL,            // the share of the time all of its containers were full
