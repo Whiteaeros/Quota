@@ -4,7 +4,7 @@ rem SPDX-License-Identifier: GPL-3.0-or-later
 
 rem Builds stats.dll, the TesmioLoader plugin in this repository.
 rem
-rem Output:  build\stats.dll, stats.ini, stats_strings.ini and the lang\ folder.
+rem Output:  build\stats.dll, stats.rml.json, stats.ini, stats_strings.ini and the lang\ folder.
 rem          Copy these together into the plugins\ folder of your
 rem          TesmioLoader installation.
 rem
@@ -25,7 +25,7 @@ if errorlevel 1 ( echo [build] vcvars failed & exit /b 1 )
 
 cd /d "%~dp0" || exit /b 1
 rem stats_dashboard.cpp includes the native texture bindings.
-for %%F in (dashboard_native.h stats.ini stats_strings.ini lang\en.ini lang\ru.ini) do (
+for %%F in (dashboard_native.h stats.rml.json stats.ini stats_strings.ini lang\en.ini lang\ru.ini) do (
     if not exist "%%F" ( echo [build] missing %%F & exit /b 1 )
     if "%%~zF"=="0" ( echo [build] empty %%F & exit /b 1 )
 )
@@ -49,6 +49,8 @@ cl /nologo /std:c++17 /utf-8 /O2 /MT /W3 /EHsc /LD ^
    %WATER_SOURCES% /link kernel32.lib user32.lib
 if errorlevel 1 ( echo [build] stats.dll FAILED & exit /b 1 )
 
+copy /y /b stats.rml.json build\stats.rml.json >nul
+if errorlevel 1 ( echo [build] copy stats.rml.json FAILED & exit /b 1 )
 copy /y /b stats.ini build\stats.ini >nul
 if errorlevel 1 ( echo [build] copy stats.ini FAILED & exit /b 1 )
 copy /y /b stats_strings.ini build\stats_strings.ini >nul

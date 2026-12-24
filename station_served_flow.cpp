@@ -452,12 +452,25 @@ static void BreakContinuity(TrackEntry* e, long long tick)
 // A missing vehicle is not a departure we observed. Do not credit a demolished
 // bus's old onboard count as carried through. A freight head still listed after
 // detaching its passenger cars, on the other hand, has not vanished.
-static void ReportVanishedVehicles(long long tick)
+static bool ReportVanishedVehicles(long long tick, bool checkedRegistry, unsigned char** begin, unsigned count)
 {
     for (int i = 0; i < g_trackCount; ++i)
     {
         TrackEntry* e = &g_track[i];
         if (e->lastTick >= tick) continue;
+        // Only the passenger car was watched. If it detached without moving,
+        // check all heads once for this tick; never dereference a saved address.
+        if (!checkedRegistry && e->seenTick != tick && (e->lastTick == tick - 1 || e->visitOpen))
+        {
+            for (unsigned j = 0; j < count; ++j)
+            {
+                unsigned char* vehicle;
+                if (!ReadField(begin + j, &vehicle)) return false;
+                int slot = g_trackIndex.find(vehicle);
+                if (slot >= 0) g_track[slot].seenTick = tick;
+            }
+            checkedRegistry = true;
+        }
         if (e->seenTick != tick)
         {
             if (e->lastTick == tick - 1) StationHistoryBoardingsUnknown(e->station, INT_MAX);
@@ -465,6 +478,7 @@ static void ReportVanishedVehicles(long long tick)
         }
         else if (e->visitOpen) CloseVisit(e);
     }
+    return true;
 }
 
 // Same vector bounds do not imply same occupants (e.g. swap-and-pop plus
@@ -707,7 +721,7 @@ static bool WalkAndMaybeLog(long long tick, int dayOfYear)
         ++dockedThisTick;
     }
 
-    ReportVanishedVehicles(tick);
+    if (!ReportVanishedVehicles(tick, refresh, begin, count)) return false;
 
     // Throttled SERVEDFLOW validation log: one line per station visited this
     // interval (served/alight-today read back from station_history's day bucket),

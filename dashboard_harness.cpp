@@ -1982,6 +1982,20 @@ void Dossier()
     Turn(0);
     Check("reset_restores_the_live_defaults", restored && Count() == 1 && Dash::g_config.clickToJump && Dash::g_config.hideConstruction);
     CloseIt();
+
+    // The redirected writer must not truncate the INI on a late duplicate.
+    Dash::IniEdit edit = { "dashboard", "click_to_jump", "1" };
+    char* click = strstr(data, "click_to_jump=0");
+    if (click) click[strlen("click_to_jump=")] = '1';
+    const bool direct = click && Dash::SaveGrmlSettings(&edit, 1);
+    const char duplicate[] = "[dashboard]\r\nclick_to_jump=0\r\n";
+    if (!fopen_s(&file, Dash::g_ini, "ab")) { fputs(duplicate, file); fclose(file); }
+    edit = { "dashboard", "click_to_jump", "0" };
+    const bool rejected = !Dash::SaveGrmlSettings(&edit, 1);
+    char after[4096] = {};
+    if (!fopen_s(&file, Dash::g_ini, "rb")) { fread(after, 1, sizeof(after) - 1, file); fclose(file); }
+    Check("grml_validates_before_rewrite", direct && rejected && !strncmp(after, data, strlen(data)) &&
+          !strcmp(after + strlen(data), duplicate));
 }
 
 void Layouts()

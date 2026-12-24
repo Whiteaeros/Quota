@@ -10,7 +10,7 @@ cd "$(dirname "$(readlink -f "$0")")"
 ZIG=${ZIG:-$(command -v zig || ls -d /nix/store/*-zig-0.16.0/bin/zig 2>/dev/null | head -1 || true)}
 [ -n "$ZIG" ] || { echo "no zig found: set ZIG=/path/to/zig" >&2; exit 1; }
 # stats_dashboard.cpp includes the native texture bindings; never ship the header separately.
-for input in dashboard_native.h stats.ini stats_strings.ini lang/{en,ru}.ini; do
+for input in dashboard_native.h stats.rml.json stats.ini stats_strings.ini lang/{en,ru}.ini; do
     [[ -s "$input" ]] || { echo "missing or empty: $input" >&2; exit 1; }
 done
 OBJ=$(mktemp -d); trap 'rm -rf "$OBJ"' EXIT
@@ -29,7 +29,7 @@ for s in $SRC; do "$ZIG" c++ $FLAGS -c "$s.cpp" -o "$OBJ/$s.o"; OBJS+=("$OBJ/$s.
 "$ZIG" c++ -target x86_64-windows-gnu -O2 -shared -s -o "$OBJ/stats.dll" "${OBJS[@]}" -lkernel32 -luser32
 [[ ! -L "$OUT/lang" ]] || { echo "refusing symlink: $OUT/lang" >&2; exit 1; }
 mkdir -p "$OUT/lang"
-cp --remove-destination "$OBJ/stats.dll" stats.ini stats_strings.ini "$OUT/"
+cp --remove-destination "$OBJ/stats.dll" stats.rml.json stats.ini stats_strings.ini "$OUT/"
 cp --remove-destination lang/*.ini "$OUT/lang/"
 # Drop retired translations only in the two build trees. A custom destination
 # might have its own translations, or belong to another plugin.

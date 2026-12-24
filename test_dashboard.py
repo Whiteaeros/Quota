@@ -578,12 +578,17 @@ class Dashboard(unittest.TestCase):
         return {compiled: output}
 
     def test_every_claim_holds(self):
+        # Workshop layout: the INI sits beside the loaded module, not in host.pluginDir.
+        ini = self.workspace / "fixed" / "stats.ini"
+        ini.parent.mkdir()
+        ini.touch()
         completed, checks = self.run_harness("fixed", {}, "en")
         detail = f"\n{completed.stdout}\n{completed.stderr}"
         named = {claim for _, _, claims in MUTATIONS.values() for claim in claims}
         self.assertLessEqual(named, set(checks), f"the harness no longer reports a claim{detail}")
         self.assertEqual([], sorted(name for name, value in checks.items() if not value), detail)
         self.assertEqual(0, completed.returncode, detail)
+        self.assertIn(b"language = ru\r\n", ini.read_bytes())
 
     def test_the_translated_window_fits(self):
         for lang in ("ru", "pl", "de", "zh_cn"):

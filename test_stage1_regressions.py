@@ -255,9 +255,12 @@ MUTATIONS = {
          "        if (idx >= 0) g_track[idx].seenTick = tick;\n"
          "        bool credited = idx >= 0 && g_track[idx].lastTick == tick;"),
     ], ("a_freight_single_after_detaching_has_not_vanished",)),
+    "missed_detach_between_refreshes": ("flow", "station_served_flow.cpp", [
+        ("ReportVanishedVehicles(tick, refresh, begin, count)", "ReportVanishedVehicles(tick, true, begin, count)"),
+    ], ("detaching_between_refreshes_keeps_the_engine",)),
     "i4_unreadable_vehicles_ignored": ("flow", "station_served_flow.cpp", [
         ("    return everyVehicleRead;\n", "    return true;\n"),
-        ("    ReportVanishedVehicles(tick);\n", ""),
+        ("    if (!ReportVanishedVehicles(tick, refresh, begin, count)) return false;\n", ""),
     ], ("an_unreadable_vehicle_is_not_giving_up", "a_vanished_vehicle_is_not_giving_up")),
     "i5_footer_read_up_to_the_first_surprise": ("tables", "m1_collector.h", [
         ("    return !checked && strcmp(line, exact) == 0;\n",

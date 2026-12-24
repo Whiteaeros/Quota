@@ -328,6 +328,14 @@ int main(int argc, char** argv)
     setting = "unknown";
     StatsLocalizationInit(&host, image, Probe);
     CHECK(Code("en"));
+    // Host folders now empty; only the module directory has the tables.
+    CHECK(MoveFileA("plugins\\backup", "lang"));
+    CHECK(MoveFileA("plugins\\stats_strings.ini", "stats_strings.ini"));
+    CHECK(SetCurrentDirectoryA("plugins"));
+    host.pluginDir = ".";
+    CHECK(StatsSetLanguageOverride("ru") && strstr(summary, "source=lang") && strstr(summary, "fallback_en=0"));
+    CHECK(DeleteFileA("..\\lang\\en.ini"));
+    CHECK(StatsSetLanguageOverride("en") && Text(STATS_TEXT_FUEL, L"legacy EN"));
     return 0;
 }
 '''

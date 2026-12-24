@@ -1,0 +1,14 @@
+{
+  "id": "whiteaeros.quota",
+  "name": "Quota - Building Stats & Dashboard",
+  "version": "0.9.4-beta",
+  "author": "Whiteaeros",
+  "description": "Daily per-building history charts on vanilla panels, DO destination job tickets, and an in-game F8 republic dashboard.",
+  "dll": "stats.dll",
+  "defaultPriority": 1000,
+  "supportedGameVersions": ["1.2.0.9"],
+  "dependencies": [],
+  "loadAfter": [],
+  "loadBefore": [],
+  "conflictsWith": []
+}

@@ -19,6 +19,7 @@
 
 #include "stats.cpp" // deliberate: reach its static state and functions
 
+#include <initializer_list>
 #include <stdarg.h>
 #include <stdio.h>
 
@@ -282,7 +283,7 @@ struct StationLane
         config.personTripRefineOffset = 0xA8;
         config.flowEnabled = flow || docked;
         config.servedFlowEnabled = flow;
-        config.adjustedWorkersEnabled = config.busFillEnabled = flow;
+        config.adjustedWorkersEnabled = config.busFillEnabled = config.carriedThroughEnabled = flow;
         config.dockedVehicleOffset = 0xBB0;
         config.vehicleStationBackptrOffset = 0xC80;
         config.vehiclePhaseOffset = 0x594;
@@ -1388,7 +1389,7 @@ struct Bus
     }
 };
 
-struct Flow { double arrivals, served, gaveUp, alighted; bool found; };
+struct Flow { double arrivals, served, gaveUp, alighted, carried; bool found; };
 
 struct StationScene
 {
@@ -1428,7 +1429,7 @@ struct StationScene
         config.routeEndOffset = 0x688;
         config.routeIndexOffset = 0x698;
         config.reportEveryTicks = 1000000;
-        config.adjustedWorkersEnabled = config.busFillEnabled = extras;
+        config.adjustedWorkersEnabled = config.busFillEnabled = config.carriedThroughEnabled = extras;
         config.personCommuteOffset = 0x70;
         config.personRoleFlagOffset = 0x748;
         StationServedFlowInit(H, &config);
@@ -1471,6 +1472,7 @@ struct StationScene
             if (!strcmp(name, STATION_FLOW_NAME_SERVED)) flow.served = value;
             if (!strcmp(name, STATION_FLOW_NAME_GAVEUP)) flow.gaveUp = value;
             if (!strcmp(name, STATION_FLOW_NAME_ALIGHT)) flow.alighted = value;
+            if (!strcmp(name, STATION_FLOW_NAME_CARRIED)) flow.carried = value;
         }
         return flow;
     }
@@ -1627,16 +1629,23 @@ void ServedOrGaveUp()
 
     // A freight engine is tracked through its passenger car. Detach the car:
     // the engine is still in the registry and cannot have taken the eight.
-    scene.Begin(1, true);
-    static unsigned char freight[0x8658];
-    At<int>(freight, 0x8650) = 1;
-    At<void*>(&scene.buses[0].vehicle, 0x1748) = freight;
-    At<void*>(&scene.buses[1].vehicle, 0x398) = &scene.buses[0].vehicle;
-    *(void**)(g_exeBase + 0xA317F0) = scene.registry + 2;
-    scene.stop.SetQueue(20); scene.Step();
-    *(void**)(g_exeBase + 0xA317F0) = scene.registry + 1;
-    scene.stop.SetQueue(12); scene.Step();
-    Check("a_freight_single_after_detaching_has_not_vanished", FlowIs(scene.End(), 20, 0, 8));
+    for (bool keepCar : { false, true })
+    {
+        scene.Begin(0, true);
+        scene.buses[0].SetLoad(3);
+        static unsigned char freight[0x8658];
+        At<int>(freight, 0x8650) = 1;
+        At<void*>(&scene.buses[0].vehicle, 0x1748) = freight;
+        At<void*>(&scene.buses[1].vehicle, 0x398) = &scene.buses[0].vehicle;
+        *(void**)(g_exeBase + 0xA317F0) = scene.registry + 2;
+        scene.stop.SetQueue(20); scene.Step();
+        if (keepCar) At<void*>(&scene.buses[1].vehicle, 0x398) = NULL; // no rediscovery
+        else *(void**)(g_exeBase + 0xA317F0) = scene.registry + 1;
+        scene.stop.SetQueue(12); scene.Step();
+        const Flow flow = scene.End();
+        Check(keepCar ? "detaching_between_refreshes_keeps_the_engine" : "a_freight_single_after_detaching_has_not_vanished",
+              FlowIs(flow, 20, 0, 8) && flow.carried == 3);
+    }
 }
 
 // --- bug 8: identity tables ------------------------------------------------------------------------

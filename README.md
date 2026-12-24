@@ -1,6 +1,6 @@
 # Quota — Building Stats & Republic Dashboard for WRSR
 
-**Quota** is a native x64 plugin for *Workers & Resources: Soviet Republic* (**64-bit v1.2.0.9**, 24 November 2026 build) running on [TesmioLoader](https://github.com/MaxLegend/TesmioLoader) (API 3).
+**Quota** is a native x64 plugin for *Workers & Resources: Soviet Republic* (**64-bit v1.2.0.9**, 24 November 2026 build) running on [TesmioLoader](https://github.com/MaxLegend/TesmioLoader) (v0.3.4–v0.4.6, API 3–4), [Glorious Republic Mod Loader (GRML)](https://github.com/ZydraHydra/GloriousRepublicModLoader), or Republic Mod Loader (RML).
 
 Adds a day-by-day history for individual buildings. Quota records daily building history, draws charts and tooltips directly inside the game's own building windows across **14 building families**, tracks recurring Distribution Office **Job Tickets**, and adds an in-game **F8 Republic Dashboard**.
 
@@ -70,19 +70,19 @@ Every feature and tooltip switch lives in `plugins/stats.ini` under `[features]`
 ## Requirements & Install
 
 - **Game:** *Workers & Resources: Soviet Republic* 64-bit, **v1.2.0.9** (24 November 2026 build, `SOVIET64.exe` SHA-256 `3eb4649c01c6a4e01f86ace3bd8135d6359ec3774cf93e17ab69c0f1b65e6d28`). Quota verifies expected machine-code bytes at its hook sites before attaching and refuses to hook if they do not match.
-- **Loader:** [TesmioLoader](https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177) **v0.3.4+** (including **v0.4.6**, plugin API 3–4) by MaxLegend, installed separately.
-
-1. Install TesmioLoader following its own instructions so `tesmiolauncher.exe` and its `plugins/` folder are in place.
-   - **TesmioLoader v0.4.x (current):** `plugins/` sits directly next to `tesmiolauncher.exe` (usually `SovietRepublic/plugins/` or `SovietRepublic/tesmioloader/plugins/`).
-   - **Older TesmioLoader v0.3.x:** `SovietRepublic/tesmioloader/build/plugins/`. *(Note: older 0.3.x installs shipped `resources.dll`, `deposits.dll`, and `depletion.dll` enabled by default, two of which modify saves permanently — remove those three DLLs if you have them and only want Quota. TesmioLoader v0.4.6+ ships clean with no bundled plugins.)*
-2. Download the latest release zip (or subscribe on Steam Workshop) and copy the entire `plugins/` contents into your TesmioLoader `plugins/` folder:
-   ```text
-   plugins/stats.dll
-   plugins/stats.ini
-   plugins/stats_strings.ini
-   plugins/lang/{en,ru,pl,de,zh_cn}.ini
-   ```
-3. Launch the game through `tesmiolauncher.exe` with Steam running. Press **F8** for the dashboard or click any supported building.
+- **Loader (pick one):**
+  - **[Glorious Republic Mod Loader (GRML)](https://steamcommunity.com/sharedfiles/filedetails/?id=3846999477) / Republic Mod Loader (RML):** Subscribe to Quota on Steam Workshop, enable **Quota - Building Stats & Dashboard** (auto-discovered via `plugins/stats.rml.json`), and launch — no manual file copying needed. GRML automatically keeps your F8 Settings edits under `%LOCALAPPDATA%\GRML\configs\` across Workshop updates.
+  - **[TesmioLoader](https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177) v0.3.4+** (including **v0.4.6**, plugin API 3–4) by MaxLegend, installed separately:
+    1. Install TesmioLoader so `tesmiolauncher.exe` and its `plugins/` folder are in place (`SovietRepublic/plugins/` or `SovietRepublic/tesmioloader/plugins/` on v0.4.x; `SovietRepublic/tesmioloader/build/plugins/` on older v0.3.x — remove `resources.dll`, `deposits.dll`, and `depletion.dll` if on 0.3.x and you only want Quota).
+    2. Copy the entire `plugins/` contents from the release zip or Steam Workshop folder into your TesmioLoader `plugins/` folder:
+       ```text
+       plugins/stats.dll
+       plugins/stats.ini
+       plugins/stats_strings.ini
+       plugins/stats.rml.json
+       plugins/lang/{en,ru,pl,de,zh_cn}.ini
+       ```
+    3. Launch through `tesmiolauncher.exe` with Steam running and press **F8**.
 
 ### Save safety & uninstall
 Quota **never writes into your save files** and **never alters simulation state**. History is stored separately as plain text inside the `stats/` folder next to `tesmiolauncher.exe`. The only file written on user action is `stats.ini` when you click **Save** in F8 Settings. To uninstall, delete the copied files above plus that `stats/` folder; your saves load normally without the plugin.

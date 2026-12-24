@@ -3759,7 +3759,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* host, TsmPlugi
     StatsRenderSetTravelUnits(ConfigFloat("servedflow", "p70_units_per_hour", 114.0f),
                               ConfigFloat("servedflow", "despawn_hours", 5.0f));
     info->name = "stats";
-    info->version = "0.9.3-beta";
+    info->version = "0.9.4-beta";
     LoadSettings();
 #if STATS_FEAT_ELECTRICITY_PROBE
     if (g_statsRuntimeFeatures.electricityProbe) StatsElectricityProbeInit(host);

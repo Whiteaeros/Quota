@@ -10,6 +10,7 @@
 
 #include "tsm_abi.h"
 #include "stats_localization.h"
+#include "stats_module.h"
 
 #define STATS_TEXT_CAPACITY 512
 // Each file is bounded independently, including the legacy bilingual file.
@@ -1057,12 +1058,35 @@ static int ParseTable(Translation& table, char* bytes, DWORD size, const char* c
 
 static HANDLE OpenTable(const char* code)
 {
-    if (!g_host || !g_host->baseDir) { SetLastError(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    char path[MAX_PATH];
-    int n = code ? _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\plugins\\lang\\%s.ini", g_host->baseDir, code)
-                 : _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\plugins\\stats_strings.ini", g_host->baseDir);
-    if (n < 0) { SetLastError(ERROR_FILENAME_EXCED_RANGE); return INVALID_HANDLE_VALUE; }
-    return CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (!g_host || ((!g_host->pluginDir || !*g_host->pluginDir) && (!g_host->baseDir || !*g_host->baseDir)))
+    { SetLastError(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    char base[MAX_PATH], module[MAX_PATH];
+    const char* dirs[] = {
+        g_host->pluginDir,
+        g_host->baseDir && *g_host->baseDir &&
+            _snprintf_s(base, MAX_PATH, _TRUNCATE, "%s\\plugins", g_host->baseDir) >= 0 ? base : NULL,
+        StatsModuleDirectory(module) ? module : NULL
+    };
+    DWORD error = ERROR_INVALID_PARAMETER;
+    for (int i = 0; i < _countof(dirs); ++i)
+    {
+        const char* dir = dirs[i];
+        if (!dir || !*dir) continue;
+        bool duplicate = false;
+        for (int j = 0; j < i; ++j)
+            if (dirs[j] && !_stricmp(dir, dirs[j])) duplicate = true;
+        if (duplicate) continue;
+        char path[MAX_PATH];
+        int n = code ? _snprintf_s(path, MAX_PATH, _TRUNCATE, "%s\\lang\\%s.ini", dir, code)
+                     : _snprintf_s(path, MAX_PATH, _TRUNCATE, "%s\\stats_strings.ini", dir);
+        if (n < 0) { error = ERROR_FILENAME_EXCED_RANGE; continue; }
+        HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file != INVALID_HANDLE_VALUE) return file;
+        error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) break;
+    }
+    SetLastError(error);
+    return INVALID_HANDLE_VALUE;
 }
 
 static int ReadTable(HANDLE file, const char* code, bool legacy)

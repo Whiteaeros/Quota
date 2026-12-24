@@ -7,6 +7,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <float.h>
+#include <fcntl.h>
+#include <io.h>
 #include <math.h>
 #include <initializer_list>
 #include <algorithm>
@@ -23,6 +25,7 @@
 #include "station_history.h"
 #include "stats_features.h"
 #include "stats_localization.h"
+#include "stats_module.h"
 #include "stats_wrap.h"
 #include "stats_render.h"
 #include "stats_perf.h"
@@ -2203,6 +2206,12 @@ void PrepareSettings()
     g_ini[0] = 0;
     if (g_host && g_host->pluginDir && *g_host->pluginDir &&
         _snprintf_s(g_ini, MAX_PATH, _TRUNCATE, "%s\\stats.ini", g_host->pluginDir) < 0) g_ini[0] = 0;
+    if (g_host && (!g_ini[0] || GetFileAttributesA(g_ini) == INVALID_FILE_ATTRIBUTES))
+    {
+        char dir[MAX_PATH], path[MAX_PATH];
+        if (StatsModuleDirectory(dir) && _snprintf_s(path, MAX_PATH, _TRUNCATE, "%s\\stats.ini", dir) >= 0 &&
+            GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) strcpy_s(g_ini, path);
+    }
     char language[32] = "auto";
     if (g_host && g_host->configString)
         g_host->configString("plugins\\stats.ini", "localization", "language", language, sizeof(language), "auto");
@@ -2216,7 +2225,7 @@ void PrepareSettings()
 // binary or over-long lines. No fixed limit on the size of the INI itself.
 struct IniEdit { const char* section; const char* key; char value[32]; bool done; };
 
-bool PatchSettings(FILE* source, FILE* dest, IniEdit* edits, int n)
+template<class Emit> bool PatchSettings(FILE* source, IniEdit* edits, int n, Emit emit)
 {
     char line[8192];
     const char* section = "";
@@ -2224,15 +2233,15 @@ bool PatchSettings(FILE* source, FILE* dest, IniEdit* edits, int n)
         for (int i = 0; i < n; ++i)
             if (!edits[i].done && !_stricmp(section, edits[i].section))
             {
-                fprintf(dest, "%s=%s\r\n", edits[i].key, edits[i].value);
+                emit("%s=%s\r\n", edits[i].key, edits[i].value);
                 edits[i].done = true;
             }
     };
-    bool first = true;
+    long long bytes = 0;
     while (fgets(line, sizeof(line), source))
     {
-        if (first && !strncmp(line, "\xEF\xBB\xBF", 3)) return false;
-        first = false;
+        if (!bytes && !strncmp(line, "\xEF\xBB\xBF", 3)) return false;
+        bytes += strlen(line);
         const size_t length = strcspn(line, "\r\n");
         if (strcmp(line + length, "\r\n") && strcmp(line + length, "\n") && !(feof(source) && !line[length])) return false;
         line[length] = 0;
@@ -2257,39 +2266,63 @@ bool PatchSettings(FILE* source, FILE* dest, IniEdit* edits, int n)
                 if (edit.done) return false;
                 const char* value = equals + 1 + strspn(equals + 1, " \t");
                 // Profile reads include inline comments in the value (notably language).
-                fprintf(dest, "%.*s%s\r\n", (int)(value - line), line, edit.value);
+                emit("%.*s%s\r\n", (int)(value - line), line, edit.value);
                 changed = edit.done = true;
                 break;
             }
         }
-        if (!changed) fprintf(dest, "%s\r\n", line);
+        if (!changed) emit("%s\r\n", line);
     }
     flush();
     for (int i = 0; i < n; ++i)
         if (!edits[i].done)
         {
             section = edits[i].section;
-            fprintf(dest, "[%s]\r\n", section);
+            emit("[%s]\r\n", section);
             flush();
         }
-    return feof(source) && !ferror(source) && !ferror(dest);
+    // A NUL in the final unterminated line can otherwise hide bytes from fgets callers.
+    return feof(source) && !ferror(source) && bytes == _ftelli64(source);
+}
+
+// GRML redirects CreateFile, not renames. Read the redirected copy and finish
+// every edit before requesting CREATE_ALWAYS (which also triggers its backup).
+bool SaveGrmlSettings(IniEdit* edits, int n)
+{
+    HANDLE input = CreateFileA(g_ini, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (input == INVALID_HANDLE_VALUE) return false;
+    int fd = _open_osfhandle((intptr_t)input, _O_RDONLY | _O_BINARY);
+    if (fd < 0) { CloseHandle(input); return false; }
+    FILE* source = _fdopen(fd, "rb");
+    if (!source) { _close(fd); return false; }
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(input, &size) || size.QuadPart < 0 || size.QuadPart > MAXDWORD)
+    { fclose(source); return false; }
+    // Worst case every byte is LF. Leave room for all missing keys and sections.
+    const size_t capacity = 2 * (size_t)size.LowPart + 8192;
+    char* data = (char*)VirtualAlloc(NULL, capacity, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!data) { fclose(source); return false; }
+    size_t used = 0;
+    bool ok = PatchSettings(source, edits, n, [&](const char* fmt, auto... args) {
+        if (used == capacity) return;
+        int len = _snprintf_s(data + used, capacity - used, _TRUNCATE, fmt, args...);
+        used = len < 0 ? capacity : used + len;
+    });
+    if (fclose(source) || used >= capacity || used > MAXDWORD) ok = false;
+    if (ok)
+    {
+        HANDLE dest = CreateFileA(g_ini, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD written;
+        ok = dest != INVALID_HANDLE_VALUE && WriteFile(dest, data, (DWORD)used, &written, NULL) && written == used;
+        if (dest != INVALID_HANDLE_VALUE && !CloseHandle(dest)) ok = false;
+    }
+    VirtualFree(data, 0, MEM_RELEASE);
+    return ok;
 }
 
 bool SaveSettings()
 {
-    // Never partially rewrite a player's INI if the volume fills or a write
-    // is refused. The sibling temporary file also keeps replacement atomic.
-    char temp[MAX_PATH];
-    if (!g_ini[0] || _snprintf_s(temp, MAX_PATH, _TRUNCATE, "%s.%lu.tmp", g_ini, GetCurrentProcessId()) < 0 ||
-        !CopyFileA(g_ini, temp, TRUE)) return false;
-    const DWORD attributes = GetFileAttributesA(temp);
-    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY))
-    {
-        // CopyFile inherited the player's read-only bit. Leave the original alone.
-        SetFileAttributesA(temp, attributes & ~FILE_ATTRIBUTE_READONLY);
-        DeleteFileA(temp);
-        return false;
-    }
+    if (!g_ini[0]) return false;
     IniEdit edits[5 + 2 * _countof(kOptions)] = {};
     int n = 0;
     auto set = [&](const char* key, int value) {
@@ -2315,8 +2348,24 @@ bool SaveSettings()
         edit.key = "language";
         strcpy_s(edit.value, kLanguages[g_language]);
     }
+    if (GetModuleHandleA("grml_runtime.dll")) return SaveGrmlSettings(edits, n);
+
+    // Never partially rewrite a player's INI if the volume fills or a write
+    // is refused. The sibling temporary file also keeps replacement atomic.
+    char temp[MAX_PATH];
+    if (_snprintf_s(temp, MAX_PATH, _TRUNCATE, "%s.%lu.tmp", g_ini, GetCurrentProcessId()) < 0 ||
+        !CopyFileA(g_ini, temp, TRUE)) return false;
+    const DWORD attributes = GetFileAttributesA(temp);
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY))
+    {
+        // CopyFile inherited the player's read-only bit. Leave the original alone.
+        SetFileAttributesA(temp, attributes & ~FILE_ATTRIBUTE_READONLY);
+        DeleteFileA(temp);
+        return false;
+    }
     FILE *source = NULL, *dest = NULL;
-    bool ok = !fopen_s(&source, g_ini, "rb") && !fopen_s(&dest, temp, "wb") && PatchSettings(source, dest, edits, n);
+    bool ok = !fopen_s(&source, g_ini, "rb") && !fopen_s(&dest, temp, "wb") &&
+        PatchSettings(source, edits, n, [&](const char* fmt, auto... args) { fprintf(dest, fmt, args...); }) && !ferror(dest);
     if (source) fclose(source);
     if (dest && fclose(dest)) ok = false;
     if (ok && MoveFileExA(temp, g_ini, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
