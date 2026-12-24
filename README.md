@@ -2,7 +2,7 @@
 
 **Quota** is a native x64 plugin for *Workers & Resources: Soviet Republic* (**64-bit v1.2.0.9**, 24 November 2026 build) running on [TesmioLoader](https://github.com/MaxLegend/TesmioLoader) (API 3).
 
-WRSR shows what a building is doing right now and gives you republic-wide charts, but it does not keep a day-by-day history for individual buildings. Quota records daily building history, draws charts and tooltips directly inside the game's own building windows across **14 building families**, tracks recurring Distribution Office **Job Tickets**, and adds an in-game **F8 Republic Dashboard**.
+Adds a day-by-day history for individual buildings. Quota records daily building history, draws charts and tooltips directly inside the game's own building windows across **14 building families**, tracks recurring Distribution Office **Job Tickets**, and adds an in-game **F8 Republic Dashboard**.
 
 > **Beta notice:** Playtested on one republic and one monitor (2560×1600 under Proton). Other resolutions, DPI scales, and late-game republics may turn up layout clipping or edge cases — screenshots and `tesmioloader.log` bug reports are welcome.
 
