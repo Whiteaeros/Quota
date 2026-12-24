@@ -134,14 +134,14 @@ static bool BuildAndDraw(void* game, unsigned char* window, float* newBottom)
     // FAMILY GATE: type 7 only (this builder also serves type 0x5C water wells),
     // and among type 7 only ore/gravel deposits (4 is forestry, 8/9 are water
     // sources, 10+ are mod deposits). Anything else draws nothing at all.
-    if (*(int*)(typeDesc + T_BUILDING_TYPE) != (int)g_config.mineType)
+    if (g_config.mineType != 7 || *(int*)(typeDesc + T_BUILDING_TYPE) != 7)
     {
         InterlockedIncrement64(&g_typeRejects);
         return RejectMineHook(0x008, "primary_type_not_mine");
     }
     int depositType = *(int*)(typeDesc + g_config.depositTypeOffset);
     if (depositType < 0 || depositType > 31 ||
-        ((g_config.depositMask >> depositType) & 1u) == 0)
+        ((g_config.depositMask & MINE_DEPOSIT_MASK_ORE_GRAVEL) & (1u << depositType)) == 0)
     {
         InterlockedIncrement64(&g_typeRejects);
         return RejectMineHook(0x010, "deposit_type_out_of_family");
@@ -186,13 +186,15 @@ static void MinePanelHook(void* game, void* window)
             ? *(float*)(bytes + W_BOTTOM) : 0.0f;
         if (BuildAndDraw(game, bytes, &newBottom) &&
             Readable(bytes + W_BOTTOM, sizeof(float)) && _finite(originalBottom) &&
-            _finite(newBottom) && newBottom > originalBottom &&
+            _finite(newBottom) && newBottom >= originalBottom &&
             newBottom - originalBottom <= 1200.0f)
         {
             InterlockedIncrement64(&g_panelsDrawn);
             if (InterlockedCompareExchange(&g_panelLogged, 1, 0) == 0)
                 g_host->log("stats mine extraction lane active thread=%ld", threadId);
-            *(volatile float*)(bytes + W_BOTTOM) = newBottom;
+            // A compact-only panel uses the native header, not extra content space.
+            if (newBottom > originalBottom)
+                *(volatile float*)(bytes + W_BOTTOM) = newBottom;
         }
         else
             RejectMineHook(0x100, "post_draw_bottom_validation");

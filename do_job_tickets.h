@@ -19,7 +19,7 @@
 // source (0x2009AE, the office's tick calls it at 0x1FFFDB). So the counts are of what is certain, and
 // a little low.
 //
-// Trips with the same source, destination and good are one ticket. An office keeps the
+// Trips with the same destination and good are one ticket. An office keeps the
 // JOB_TICKETS_PER_OFFICE it delivered for last. They are the annex of a lane (building_lane.h), and
 // what was added on a day is an event of it, so they follow the office through loads, copies of
 // saves and reused save slots as its charts do. The trips of a day not yet over when the game was
@@ -45,7 +45,9 @@ struct DoJobTicket
 {
     // Definitions, as in the game's files. StatsBuildingLabel and StatsResourceLabel (stats_render.h)
     // have the words the player knows them by.
-    char sourceName[LANE_DEFINITION_CAPACITY];
+    char sourceName[LANE_DEFINITION_CAPACITY]; // latest source, not part of the key
+    int sourceCount; // distinct anchors, a lower bound if moreSources
+    bool moreSources;
     char destName[LANE_DEFINITION_CAPACITY];
     char resourceName[JOB_GOOD_CAPACITY];
     int sourceX, sourceZ, destX, destZ; // where they stand, in quarters of a metre

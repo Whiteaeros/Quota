@@ -100,13 +100,18 @@ void DashboardNoteFactoryDay(long long loadState, int logicalId, int generation,
 // Render thread. Opens the window on `tab` (DASHBOARD_TAB_*) with that building's row in sight, or on
 // what the drill-down has to say of it.
 void DashboardOpenForBuilding(void* building, int tab);
+// Live title for an assigned ticket endpoint, otherwise its translated building definition.
+void DashboardJobLabel(const void* office, const char* definition, int x, int z, wchar_t (&out)[128]);
 // More about one building than fits into a row, such as the jobs of a distribution office. Writes
 // line `line` and returns how many there are, or -1 if it knows nothing of that building. Called on
-// the render thread for the lines in sight, line 0 always first, on every frame, so it should only format.
-// Plain lines are accepted. Tickets are tab-separated: route, cargo/trips, average tonnes,
+// the render thread for the lines in sight, line 0 first. Line -1 only asks whether to show
+// the Jobs button: no need to resolve names or format any text.
+// Plain lines are accepted. Tickets are tab-separated: destination, cargo/trips, average tonnes,
 // fill label, full/part, cycle days, raw fill ratio. A newline starts a hover-only explanation.
 // Return -1 as well while the republic the building is of is not the one there is.
-typedef int (*DashboardDrillDown)(void* building, int line, wchar_t* out, size_t capacity);
+// For a ticket, return the displayed snapshot entry, borrowed until the next call.
+struct DoJobTicket;
+typedef int (*DashboardDrillDown)(void* building, int line, wchar_t* out, size_t capacity, const DoJobTicket** ticket);
 void DashboardSetDrillDown(DashboardDrillDown source);
 
 // Optional render-thread providers, registered before installation. Never keep the

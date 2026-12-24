@@ -16,6 +16,7 @@
 #include <wchar.h>
 
 #include "stats_dashboard.h"
+#include "do_job_tickets.h"
 #include "heat_history.h"
 #include "mine_history.h"
 #include "panel_families.h"
@@ -131,8 +132,9 @@ bool g_placed;
 bool g_drawn;                     // the four above are what is on the screen
 bool g_dragging;
 float g_dragX, g_dragY;
-enum HitKind { HIT_TITLE, HIT_CLOSE, HIT_TAB, HIT_FILTER, HIT_SORT, HIT_ROW, HIT_JOBS, HIT_BACK, HIT_PREVIOUS, HIT_NEXT, HIT_STEP, HIT_SAVE, HIT_RESET };
-struct Hit { float x, y, width, height; HitKind kind; int value; void* building; long long loadState; };
+enum HitKind { HIT_TITLE, HIT_CLOSE, HIT_TAB, HIT_FILTER, HIT_SORT, HIT_ROW, HIT_DETAIL_ROW, HIT_JOBS, HIT_BACK, HIT_PREVIOUS, HIT_NEXT, HIT_STEP, HIT_SAVE, HIT_RESET };
+struct Destination { int x, z; char definition[LANE_DEFINITION_CAPACITY]; };
+struct Hit { float x, y, width, height; HitKind kind; int value; void* building; long long loadState; Destination destination; };
 Hit g_hits[DB_HITS]; // what was drawn last, which is what somebody clicked on
 int g_hitCount;
 
@@ -388,9 +390,9 @@ struct Percent
 // right at a strict cutoff, where the value is better stated as "<2".
 struct Below : Number
 {
-    Below(double value, int cutoff) : Number(value, 1)
+    Below(double value, int cutoff, int decimals = 1) : Number(value, decimals)
     {
-        if (value >= cutoff - 0.05) _snwprintf_s(text, 24, _TRUNCATE, L"<%d", cutoff);
+        if (value >= cutoff - (decimals == 2 ? 0.005 : 0.05)) _snwprintf_s(text, 24, _TRUNCATE, L"<%d", cutoff);
     }
 };
 
@@ -830,8 +832,9 @@ void Fuel(const Building* of, Row* row, double stock, double burned)
 {
     if (stock < 0.0 || burned < 0.0) return;
     wchar_t problem[160];
-    const double days = burned > 0.0 ? stock / burned : -1.0;
-    const bool none = stock < 0.00001;
+    const double shared = burned > 0.0 ? PanelSharedRunway(of->building, g_context.loadState) : -1.0;
+    const double days = shared >= 0.0 ? shared : burned > 0.0 ? stock / burned : -1.0;
+    const bool none = shared >= 0.0 ? shared == 0.0 : stock < 0.00001;
     const DashboardLevels& runway = g_config.alerts.fuelRunwayDays;
     const bool critical = days < runway.crit;
     if (none)
@@ -839,7 +842,8 @@ void Fuel(const Building* of, Row* row, double stock, double burned)
               burned > 0.0 ? STATS_TEXT_DASH_WHY_DRY : STATS_TEXT_DASH_WHY_IDLE);
     else if (days >= 0.0 && days < runway.warn)
         Alert(of, critical, 1.0 - days / runway.warn,
-              ALERT_TEXT(STATS_TEXT_DASH_ALERT_RUNWAY, Below(days, runway.at(critical))), STATS_TEXT_DASH_ADVICE_RUNWAY,
+              ALERT_TEXT(shared >= 0.0 ? STATS_TEXT_RUNWAY_SHARED : STATS_TEXT_DASH_ALERT_RUNWAY,
+                         Below(days, runway.at(critical), shared >= 0.0 ? 2 : 1)), STATS_TEXT_DASH_ADVICE_RUNWAY,
               STATS_TEXT_DASH_WHY_RUNWAY, Number(runway.at(critical), 1));
     if (!row) return;
     Line(row, STATS_TEXT_DASH_LINE_FUEL, Number(stock), Number(burned));
@@ -850,7 +854,7 @@ void Fuel(const Building* of, Row* row, double stock, double burned)
     }
     else if (days >= 0.0)
     {
-        StatsFormat(problem, 160, STATS_TEXT_DASH_FUEL_DAYS, Number(days, days < 10.0 ? 1 : 0));
+        StatsFormat(problem, 160, STATS_TEXT_DASH_FUEL_DAYS, Number(days, shared >= 0.0 ? 2 : days < 10.0 ? 1 : 0));
         Cell(row, 3, problem, days, critical ? TONE_CRITICAL : days < runway.warn ? TONE_WARNING : TONE_PLAIN);
         if (days < runway.warn) row->weight = (float)(3.0 + (1.0 - days / runway.warn) * 2.0);
     }
@@ -1686,6 +1690,31 @@ void Refresh()
     if (shown->loadState != g_context.loadState || shown->tab != g_tab || shown->filter != g_filter[g_tab]) { shown->count = 0; shown->loadState = 0; }
 }
 
+// Resolve the anchor of the displayed ticket only on a click. The snapshot may be
+// reordered by now, and the office need no longer have this destination assigned.
+void* FindDestination(const Destination& destination)
+{
+    __try
+    {
+        unsigned char* game = g_exeBase + DB_GAME;
+        void** begin = *(void***)(game + g_config.buildingsBeginOffset);
+        const size_t bytes = *(ULONG_PTR*)(game + g_config.buildingsEndOffset) - (ULONG_PTR)begin;
+        if (!begin || !bytes || bytes % sizeof(void*) || bytes / sizeof(void*) > _countof(g_nextSlot) ||
+            !Readable(begin, bytes)) return NULL;
+        for (size_t i = 0; i < bytes / sizeof(void*); ++i)
+        {
+            void* building = begin[i];
+            if ((ULONG_PTR)building < 65536) continue;
+            char live[LANE_DEFINITION_CAPACITY];
+            int x, z;
+            if (PanelReadPlace(building, live, &x, &z) && x == destination.x && z == destination.z &&
+                !strcmp(live, destination.definition)) return building;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return NULL;
+}
+
 // --- To a building ----------------------------------------------------------------------------------
 // As the game's own "move camera to time-lapse camera position" does it, from the same place in the
 // frame: the position, a point one unit ahead of it, and CalculateView. The camera keeps its angle and
@@ -1744,8 +1773,8 @@ void JumpTo(void* building, long long loadState)
 // In units of DPI 1.
 #define DB_WIDTH        960.0f
 #define DB_MARGIN       4.0f   // kept to the edges of the screen
-// window_big.png (1024 x 850) has about 18 transparent/shaded pixels per edge.
-// At most 960 wide, but up to 40 rows tall: reserve the vertical rim proportionally.
+// Content inset, independent of the native title strip. Reserve the vertical
+// rim proportionally: at most 960 wide, but up to 40 rows tall.
 #define DB_PAD_X        22.0f
 #define DB_PAD          12.0f
 #define DB_TITLE_H      34.0f
@@ -1796,9 +1825,20 @@ bool Inside(float x, float y, float left, float top, float width, float height)
 }
 bool OverWindow(float x, float y) { return g_drawn && Inside(x, y, g_x, g_y, g_width, g_height); }
 
-bool AddHit(float x, float y, float width, float height, HitKind kind, int value = 0, void* building = NULL)
+bool AddHit(float x, float y, float width, float height, HitKind kind, int value = 0, void* building = NULL,
+            const DoJobTicket* ticket = NULL)
 {
-    if (g_hitCount < DB_HITS) g_hits[g_hitCount++] = { x, y, width, height, kind, value, building, g_context.loadState };
+    if (g_hitCount < DB_HITS)
+    {
+        Hit& hit = g_hits[g_hitCount++];
+        hit = { x, y, width, height, kind, value, building, g_context.loadState };
+        if (ticket)
+        {
+            hit.destination.x = ticket->destX;
+            hit.destination.z = ticket->destZ;
+            strcpy_s(hit.destination.definition, ticket->destName);
+        }
+    }
     return g_cursor && !g_dragging && Inside(g_cursorX, g_cursorY, x, y, width, height);
 }
 
@@ -1954,6 +1994,15 @@ const wchar_t* RowHint(const Row* row)
         wcsncat_s(text, 4096, line, _TRUNCATE);
     };
     if (row->town[0]) append(row->town);
+    if (row->type == STATS_TEXT_DASH_TYPE_HEAT || row->type == STATS_TEXT_DASH_TYPE_POWER)
+    {
+        const double shared = PanelSharedRunway(row->building, g_context.loadState);
+        if (shared >= 0.0)
+        {
+            StatsFormat(g_line, 512, STATS_TEXT_RUNWAY_SHARED, Number(shared, 2));
+            append(g_line);
+        }
+    }
     if (g_targets && (row->vehicleFamily == PANEL_FAMILY_DISTRIBUTION || row->vehicleFamily == PANEL_FAMILY_RAIL_OFFICE))
     {
         static PanelEmptyTarget targets[PANEL_EMPTY_LIMIT];
@@ -2033,14 +2082,22 @@ void DrawTip(const wchar_t* text, const Row* row)
 }
 
 float VerticalPad(float height) { return (std::max)(DB_PAD, ceilf(height * 0.024f)); }
+// window_big.png is 1024 x 850. Its red strip occupies rows 36..76.
+// Start inside the rounded shoulders and cover the entire strip even at 40 rows.
+float TitleTop(float height) { return height * (30.0f / 850); }
+float TitleHeight(float height) { return (std::max)(DB_TITLE_H, height * (47.0f / 850)); }
 
 // The size of the window, the same on every tab, and no more rows than the screen has room for.
 int Measure()
 {
     const float u = g_surface.dpi;
     const float across = g_surface.width / u - DB_MARGIN * 2.0f, down = g_surface.height / u - DB_MARGIN * 2.0f;
-    const float fixed = DB_TITLE_H + DB_TABS_H + DB_FILTER_H + DB_BANNER_H + DB_HEAD_H + DB_FOOT_H;
-    const float around = fixed + 2 * VerticalPad((std::min)(down, (fixed + DB_ROW_H * g_config.maxRows) / 0.952f));
+    const float fixed = DB_TABS_H + DB_FILTER_H + DB_BANNER_H + DB_HEAD_H + DB_FOOT_H;
+    // Account for both the minimum title height and its proportional size on tall frames.
+    const float body = fixed + DB_ROW_H * g_config.maxRows;
+    const float limit = (std::min)(down, (std::max)((body + DB_TITLE_H) / (1 - 0.024f - 30.0f / 850),
+                                                   body / (1 - 0.024f - 77.0f / 850)));
+    const float around = fixed + VerticalPad(limit) + TitleTop(limit) + TitleHeight(limit);
     int rows = (int)((down - around) / DB_ROW_H);
     if (rows > g_config.maxRows) rows = g_config.maxRows;
     if (rows < 1) rows = 1;
@@ -2342,6 +2399,10 @@ void Click(float x, float y)
         g_dirty = true;
         break;
     case HIT_ROW: if (!hit->building) break; g_focus = hit->building; g_focusPending = false; JumpTo(hit->building, hit->loadState); break;
+    case HIT_DETAIL_ROW:
+        if (g_config.clickToJump && g_cameraKnown && g_detail == hit->building)
+            JumpTo(FindDestination(hit->destination), hit->loadState);
+        break;
     case HIT_JOBS: g_focus = g_detail = hit->building; g_page = 0; break;
     case HIT_BACK: g_detail = NULL; g_focusPending = g_focus != NULL; break;
     case HIT_PREVIOUS: Turn(-1); break;
@@ -2575,7 +2636,7 @@ const Row* DrawRows(float x, float y, float room, int rows)
             left += widths[column] + gap;
         }
         wchar_t unused[8];
-        if (jobs && g_drillDown(row->building, 0, unused, 8) >= 0)
+        if (jobs && g_drillDown(row->building, -1, unused, 8, NULL) >= 0)
         {
             const float button = x + room - u * 56.0f;
             const bool overJobs = AddHit(button, top + u * 2.0f, u * 56.0f, u * (DB_ROW_H - 4.0f), HIT_JOBS, at, row->building);
@@ -2586,9 +2647,9 @@ const Row* DrawRows(float x, float y, float room, int rows)
     return hovered;
 }
 
-// In a narrow window figures sit on the row below the route. Keep the
+// In a narrow window figures sit on the row below the destination. Keep the
 // detail provider's first answer: asking twice might mix two snapshots.
-bool DrawDetail(float x, float y, float room, int rows, const wchar_t** told)
+bool DrawDetail(float x, float y, float room, int rows, const wchar_t** told, bool& hasTickets)
 {
     const float u = g_surface.dpi;
     // A different building may have been removed between the half-second
@@ -2597,9 +2658,11 @@ bool DrawDetail(float x, float y, float room, int rows, const wchar_t** told)
     if (!Eligible(g_detail)) return false;
     static wchar_t first[DB_LINE], text[DB_LINE], whole[DB_LINE];
     first[0] = 0;
-    const int count = g_drillDown ? g_drillDown(g_detail, 0, first, DB_LINE) : -1;
+    const DoJobTicket* ticket = NULL;
+    const int count = g_drillDown ? g_drillDown(g_detail, 0, first, DB_LINE, &ticket) : -1;
     first[DB_LINE - 1] = 0;
     if (count < 0) return false;
+    hasTickets = ticket != NULL;
     const int each = wcschr(first, L'\t') && room < u * DB_ONE_ROW && rows > 1 ? 2 : 1, fit = rows / each;
     g_pages = count > fit ? (count + fit - 1) / fit : 1;
     Turn(0);
@@ -2631,7 +2694,7 @@ bool DrawDetail(float x, float y, float room, int rows, const wchar_t** told)
         if (line >= count) break;
         // Line 0 is there already. To ask for it again is to ask for news, which the count is not of.
         text[0] = 0;
-        if (line) g_drillDown(g_detail, line, text, DB_LINE);
+        if (line) g_drillDown(g_detail, line, text, DB_LINE, &ticket);
         else wcscpy_s(text, DB_LINE, first);
         text[DB_LINE - 1] = 0;
         wchar_t* hint = wcschr(text, L'\n');
@@ -2639,7 +2702,9 @@ bool DrawDetail(float x, float y, float room, int rows, const wchar_t** told)
         wchar_t* figures = wcschr(text, L'\t');
         if (figures) *figures++ = 0;
         const float top = y + u * (DB_HEAD_H + DB_ROW_H * (float)(i * each)), height = u * DB_ROW_H * (float)each;
-        const bool over = g_cursor && !g_dragging && Inside(g_cursorX, g_cursorY, x, top, room, height);
+        const bool over = ticket ? AddHit(x, top, room, height, HIT_DETAIL_ROW, line, g_detail, ticket) :
+            g_cursor && !g_dragging && Inside(g_cursorX, g_cursorY, x, top, room, height);
+        ticket = NULL;
         if (over || (i & 1)) StatsDrawFill(x, top, room, height, over ? kLight : kStripe);
         Put(true, x, TextY(top, u * DB_ROW_H), words, DB_INK, text);
         const wchar_t* cargo = L"";
@@ -2696,22 +2761,26 @@ void DrawWindow()
     g_hitCount = 0;
     StatsDrawBarrier();
     const bool native = NativeWindowQuad(false, g_x, g_y, g_width, g_height);
-    if (native) StatsDrawFill(x, g_y + pad, room, g_height - 2 * pad, kPaper);
+    // The baked strip starts at column 13 and fades through 1005. The
+    // parchment is asymmetric; the text and buttons retain their own inset.
+    const float titleX = g_x + g_width * (13.0f / 1024), titleWidth = g_width * (993.0f / 1024);
+    const float titleHeight = u * TitleHeight(g_height / u);
+    float y = g_y + TitleTop(g_height);
+    if (native) StatsDrawFill(x, y, room, g_y + g_height - pad - y, kPaper);
     else StatsDrawFill(g_x, g_y, g_width, g_height, kPaper);
-    // Title, which is also what to take the window by, and the way out.
-    float y = g_y + pad;
-    StatsDrawFill(x, y, room, u * DB_TITLE_H, kTitle);
-    StatsDrawFill(x, y + u * (DB_TITLE_H - 2), room, 2 * u, kDark);
-    AddHit(x, y, room, u * DB_TITLE_H, HIT_TITLE);
-    Center(x + u * DB_TITLE_H, y, room - 2 * u * DB_TITLE_H, u * DB_TITLE_H, StatsText(STATS_TEXT_DASH_TITLE), DB_INK_TITLE, false);
+    StatsDrawFill(titleX, y, titleWidth, titleHeight, kTitle);
+    StatsDrawFill(titleX, y + titleHeight - 2 * u, titleWidth, 2 * u, kDark);
+    AddHit(titleX, y, titleWidth, titleHeight, HIT_TITLE);
+    Center(titleX + u * DB_TITLE_H, y, titleWidth - 2 * u * DB_TITLE_H, titleHeight, StatsText(STATS_TEXT_DASH_TITLE), DB_INK_TITLE, false);
     const float close = x + room - u * DB_TITLE_H;
     // Only the painted button lies above the title hit, not the strip around it.
     const float inset = u * 5.0f, side = u * (DB_TITLE_H - 10.0f);
-    const bool overClose = AddHit(close + inset, y + inset, side, side, HIT_CLOSE);
-    StatsDrawFill(close + inset, y + inset, side, side, overClose ? kLight : kTab);
-    if (!NativeWindowQuad(true, close + inset, y + inset, side, side))
-        Center(close + inset, y + inset, side, side, L"X", DB_INK, false);
-    y += u * DB_TITLE_H;
+    const float closeY = y + (titleHeight - side) * 0.5f;
+    const bool overClose = AddHit(close + inset, closeY, side, side, HIT_CLOSE);
+    StatsDrawFill(close + inset, closeY, side, side, overClose ? kLight : kTab);
+    if (!NativeWindowQuad(true, close + inset, closeY, side, side))
+        Center(close + inset, closeY, side, side, L"X", DB_INK, false);
+    y += titleHeight;
     for (int tab = 0; tab < DASHBOARD_TABS; ++tab)
     {
         const float width = room / (float)DASHBOARD_TABS, left = x + width * (float)tab;
@@ -2734,7 +2803,8 @@ void DrawWindow()
     const Row* hovered = NULL;
     const float list = y + u * (g_detail ? DB_ROW_H : DB_BANNER_H);
     const wchar_t* told = NULL;
-    if (g_detail && !DrawDetail(x, list, room, (std::min)(g_config.maxRows, rows + 2), &told))
+    bool hasTickets = false;
+    if (g_detail && !DrawDetail(x, list, room, (std::min)(g_config.maxRows, rows + 2), &told, hasTickets))
     {
         g_detail = NULL;
         g_focusPending = g_focus != NULL;
@@ -2780,7 +2850,12 @@ void DrawWindow()
         Put(true, x, TextY(at, height), rest - chart - 6 * u, DB_INK, StatsText(focus->trend.label));
         Spark(focus->trend, focus->name, x + rest - chart, y + 2 * u, chart, u * (DB_FOOT_H - 4), &told);
     }
-    else if (g_detail) Control(x, at, u * 110.0f, height, StatsText(STATS_TEXT_DASH_BACK), HIT_BACK, true);
+    else if (g_detail)
+    {
+        Control(x, at, u * 110.0f, height, StatsText(STATS_TEXT_DASH_BACK), HIT_BACK, true);
+        if (hasTickets && g_inputHooked && g_config.clickToJump && g_cameraKnown)
+            Put(true, x + 120 * u, at + u * 2.5f, rest - 120 * u, DB_INK_MUTED, StatsText(STATS_TEXT_DASH_JUMP_HINT));
+    }
     else if (!g_inputHooked) Put(true, x, at + u * 2.5f, rest, DB_INK_MUTED, StatsText(STATS_TEXT_DASH_READ_ONLY));
     else if (!Totals() && g_config.clickToJump && g_cameraKnown && table->count)
         Put(true, x, at + u * 2.5f, rest, DB_INK_MUTED, StatsText(STATS_TEXT_DASH_JUMP_HINT));
@@ -3271,6 +3346,32 @@ void DashboardOpenForBuilding(void* building, int tab)
     g_focusPending = building != NULL;
     if (g_filter[g_tab]) { g_filter[g_tab] = 0; g_dirty = true; }
     if (g_drillDown && g_tab == DASHBOARD_TAB_LOGISTICS) g_detail = building; // back to the list if it knows nothing of it
+}
+
+// No stored game pointers, including on replay. Restrict the lookup to this office's
+// current assignments, under the same bound and validity check as ReadDestinations.
+void DashboardJobLabel(const void* office, const char* definition, int x, int z, wchar_t (&out)[128])
+{
+    __try
+    {
+        const unsigned char* at = (const unsigned char*)office;
+        const unsigned char* const* list = *(const unsigned char* const**)(at + PF_B_ASSIGNMENTS_BEGIN);
+        const size_t bytes = *(ULONG_PTR*)(at + PF_B_ASSIGNMENTS_END) - (ULONG_PTR)list;
+        if (list && !(bytes % sizeof(void*)) && bytes / sizeof(void*) <= 1024)
+            for (size_t i = 0; i < bytes / sizeof(void*); ++i)
+            {
+                const unsigned char* assignment = list[i];
+                if (!assignment || !assignment[PF_A_VALID]) continue;
+                const unsigned char* building = *(const unsigned char**)(assignment + PF_A_BUILDING);
+                if (!building || building[PF_B_DEMOLISHED]) continue;
+                char live[LANE_DEFINITION_CAPACITY];
+                int qx, qz;
+                if (PanelReadPlace(building, live, &qx, &qz) && qx == x && qz == z &&
+                    !strcmp(live, definition) && Dash::CustomName(building, out)) return;
+            }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    StatsBuildingLabel(definition, out, _countof(out));
 }
 
 void DashboardSetDrillDown(DashboardDrillDown source) { Dash::g_drillDown = source; }

@@ -35,7 +35,7 @@ CHECK = re.compile(r"^CHECK (\w+)=(\d)$", re.MULTILINE)
 WINDOW, RENDER, LANE = "stats_dashboard.cpp", "stats_render.cpp", "building_lane.cpp"
 SHIPPED_FONT = pathlib.Path(os.environ.get("STATS_ARIAL_FNT") or os.path.expanduser(
     "~/.local/share/Steam/steamapps/common/SovietRepublic/media_soviet/fontsbitmap/data/arial.fnt"))
-TRANSLATED = {"the_window_contents_stay_inside_the_parchment", "controls_are_centered_on_both_axes", "settings_fit_at_every_scale",
+TRANSLATED = {"the_title_covers_the_native_strip", "the_window_contents_stay_inside_the_parchment", "controls_are_centered_on_both_axes", "settings_fit_at_every_scale",
               "unloaded_vehicles_leave_the_tooltip_immediately",
               "alerts_name_the_parked_vehicles", "logistics_names_the_parked_vehicles",
               "every_tab_filters_by_type_or_severity", "it_installs_where_the_frame_ends", "the_window_stays_on_the_screen", "every_text_has_its_own_place_in_the_window",
@@ -49,6 +49,24 @@ LIVE = "    const bool live = g_lastFrameMs && g_clock() - g_lastFrameMs <= DB_S
 
 # name -> (source, [(anchor, replacement)], claims that must go red)
 MUTATIONS = {
+    "jobs_have_no_jump": (WINDOW, [("JumpTo(FindDestination(hit->destination), hit->loadState);", "break;")],
+        ("jobs_go_to_the_displayed_destination",)),
+    "jobs_ignore_the_plot": (WINDOW, [("x == destination.x && z == destination.z &&", "")],
+        ("jobs_ignore_missing_or_demolished_destinations",)),
+    "jobs_offer_an_unknown_camera": (WINDOW, [("if (hasTickets && g_inputHooked && g_config.clickToJump && g_cameraKnown)",
+        "if (hasTickets && g_inputHooked && g_config.clickToJump)")], ("jobs_require_the_known_camera",)),
+    "a_replacement_counts_as_the_destination": (WINDOW, [("!strcmp(live, destination.definition)", "true")],
+        ("jobs_ignore_missing_or_demolished_destinations",)),
+    "a_job_takes_focus_from_its_office": (WINDOW, [("case HIT_DETAIL_ROW:", "case HIT_DETAIL_ROW: g_focus = NULL;")],
+        ("back_returns_to_the_office_page",)),
+    "jobs_hide_the_jump_hint": (WINDOW, [("if (hasTickets && g_inputHooked", "if (false && g_inputHooked")],
+        ("jobs_respect_the_jump_switch",)),
+    "title_inherits_the_content_gutter": (WINDOW, [("StatsDrawFill(titleX, y, titleWidth, titleHeight, kTitle);",
+        "StatsDrawFill(x, y, room, titleHeight, kTitle);")], ("the_title_covers_the_native_strip",)),
+    "tall_titles_leave_a_second_strip": (WINDOW, [("u * TitleHeight(g_height / u);", "u * DB_TITLE_H;")],
+        ("the_title_covers_the_native_strip",)),
+    "the_cross_leaves_the_title": (WINDOW, [("const float closeY = y + (titleHeight - side) * 0.5f;", "const float closeY = y - u;")],
+        ("the_title_covers_the_native_strip",)),
     "stale_building_vector_closes_jobs": (WINDOW, [("    if (!Listed(g_detail)) IndexBuildings();", "")],
         ("jobs_survive_unrelated_removals",)),
     "all_towns_sort_as_one": (WINDOW, [("const int town = wcscmp(left->town, right->town);", "const int town = 0;")],
@@ -123,7 +141,7 @@ MUTATIONS = {
         ("else if (days >= 0.0 && days < runway.warn)", "else if (false)"),
     ], ("a_low_fuel_store_is_an_alert",)),
     "an_empty_store_never_burned_is_fine": (WINDOW, [
-        ("    const bool none = stock < 0.00001;\n", "    const bool none = false;\n"),
+        ("    const bool none = shared >= 0.0 ? shared == 0.0 : stock < 0.00001;\n", "    const bool none = false;\n"),
     ], ("no_fuel_at_all_is_an_alert",)),
     "one_bad_day_is_a_pattern": (WINDOW, [
         ("count < t.factoryShortMinDays ||", "count < 1 ||"),
@@ -241,7 +259,7 @@ MUTATIONS = {
         ("    if (g_open) Settle();\n", ""),
         ("    Refresh();\n    DrawWindow();\n", "    Settle();\n    Refresh();\n    DrawWindow();\n"),
         ("    if (!g_config.context(&now) || !now.loadState || now.loadState != loadState) return;\n", ""),
-    ], ("a_click_on_the_republic_before_goes_nowhere",)),
+    ], ("a_click_on_the_republic_before_goes_nowhere", "a_jobs_click_cannot_cross_a_load")),
     "a_load_is_only_a_busy_moment": (WINDOW, [
         ("now.loadState != g_context.loadState) return BUILD_CHANGED;", "now.loadState != g_context.loadState) return BUILD_BUSY;"),
     ], ("a_load_while_the_list_is_made_empties_it", "the_jobs_of_the_republic_before_are_closed")),
@@ -256,7 +274,7 @@ MUTATIONS = {
     ], ("the_camera_asks_whose_building_it_is",)),
     "a_mark_is_overlooked": (WINDOW, [
         (" ||\n        !Readable((unsigned char*)building + PF_B_DEMOLISHED, 1) || *((unsigned char*)building + PF_B_DEMOLISHED)) return;", ") return;"),
-    ], ("nobody_goes_to_what_is_being_pulled_down",)),
+    ], ("nobody_goes_to_what_is_being_pulled_down", "jobs_ignore_missing_or_demolished_destinations")),
     "old_heat_and_old_stops_are_shown": (WINDOW, [
         ("if (plant.loadState != g_context.loadState || plant.dayCount < 0 || plant.dayCount > HEAT_HISTORY_RENDER_DAYS) continue;", ""),
     ], ("nothing_of_the_republic_before_is_shown",)),
@@ -417,8 +435,8 @@ MUTATIONS = {
          "    g_cursor = StatsCursor(&g_cursorX, &g_cursorY);"),
     ], ("two_threads_drag_and_drop_at_the_sampled_position",)),
     "the_title_stops_short_of_the_edge": (WINDOW, [
-        ("    AddHit(x, y, room, u * DB_TITLE_H, HIT_TITLE);",
-         "    AddHit(x, y, room - u * DB_TITLE_H, u * DB_TITLE_H, HIT_TITLE);"),
+        ("    AddHit(titleX, y, titleWidth, titleHeight, HIT_TITLE);",
+         "    AddHit(titleX, y, titleWidth - u * DB_TITLE_H, titleHeight, HIT_TITLE);"),
     ], ("a_quick_drag_beside_the_cross_moves_the_window",)),
     "the_pointer_goes_under_the_text": (WINDOW, [
         ("    StatsDrawBarrier();\n    // Whole pixels,", "    // Whole pixels,"),
@@ -460,6 +478,9 @@ MUTATIONS = {
     "the_first_ticket_is_asked_for_twice": (WINDOW, [
         ("        if (line) g_drillDown(", "        if (true) g_drillDown("),
     ], ("a_page_of_tickets_is_of_one_copy",)),
+    "a_ticket_names_only_the_latest_source": (RENDER, [
+        ("    if (job->sourceCount <= 1)", "    if (true)"),
+    ], ("uncut_tickets_explain_the_trip",)),
     "only_a_cut_route_is_told": (WINDOW, [
         ("            *told = whole;", "            if (clipped) *told = whole;"),
     ], ("uncut_tickets_explain_the_trip",)),

@@ -1613,8 +1613,10 @@ static void CollectRecipeStocks(FactorySample* sample)
     sample->stockComplete = 1;
     for (int recipe = 0; recipe < sample->consumptionCount; recipe++)
     {
-        const auto supply = ConnectedStock::Read(building, sample->consumption[recipe].resourcePointer, true);
         if (matches[recipe] != 1) sample->inputStock[recipe] = 0.0;
+        // A connected store cannot resolve ambiguous on-site stock, even if it is empty.
+        if (matches[recipe] > 1) { sample->stockObserved[recipe] = 0; continue; }
+        const auto supply = ConnectedStock::Read(building, sample->consumption[recipe].resourcePointer, true);
         sample->stockObserved[recipe] = matches[recipe] == 1 || supply.found;
         sample->inputStock[recipe] += supply.quantity;
     }
@@ -3467,7 +3469,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* host, TsmPlugi
     StatsRenderSetTravelUnits(ConfigFloat("servedflow", "p70_units_per_hour", 114.0f),
                               ConfigFloat("servedflow", "despawn_hours", 5.0f));
     info->name = "stats";
-    info->version = "0.7-m3-history";
+    info->version = "0.9.1-beta";
     LoadSettings();
 #if STATS_FEAT_ELECTRICITY_PROBE
     if (g_statsRuntimeFeatures.electricityProbe) StatsElectricityProbeInit(host);

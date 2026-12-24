@@ -448,7 +448,7 @@ static bool ReadFuelStock(unsigned char* building, unsigned char* fuel,
     if (matches > 1) return false;
     if (g_config.storageVectorOffset == PF_B_STORAGES)
     {
-        const auto supply = ConnectedStock::Read(building, fuel, false);
+        const auto supply = ConnectedStock::Read(building, fuel, false, *quantity);
         *quantity += supply.quantity;
         *capacity += supply.capacity;
         if (supply.found) return true;
@@ -870,6 +870,9 @@ static void Publish()
         for (int d = first; d < visibleCount; ++d)
             out->days[d - first] = visible[d].render;
         out->span = series->span;
+        ConnectedStock::RecordBurn(*out, [](const HeatRenderDay& day) {
+            return day.fuelConsumedValid ? day.fuelConsumed : -1.0;
+        });
     }
     g_health.published = g_publishedCount;
     InterlockedIncrement(&g_healthSequence);

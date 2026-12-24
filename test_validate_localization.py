@@ -64,13 +64,15 @@ class StatsLocalizationSourceContract(unittest.TestCase):
         ):
             self.assertIn(value, self.strings)
 
-    def test_player_copy_uses_plain_units_and_names_the_good_not_a_destination(self):
+    def test_player_copy_uses_plain_units_and_groups_jobs_by_destination_and_good(self):
         english = self.strings.split("[en]")[1].split("[ru]")[0]
         for line in english.splitlines():
             if " = " in line:
                 key, value = line.split(" = ", 1)
                 self.assertNotRegex(value.lower(), r"\b(stockouts?|workdays?|exposure|factor|ticks?)\b", key)
         self.assertIn("lowest fill: {1} ({2}, {3}%, {4} trips)", english)
+        self.assertIn("dash_route = Destination", english)
+        self.assertIn("job_sources = {0} sources", english)
 
     def probes(self):
         return re.findall(r'\{ "([a-z_]+)", L"([^"]+)" \}', self.source)

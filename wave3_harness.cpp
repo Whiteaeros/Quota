@@ -413,7 +413,7 @@ void ConnectedFuel()
     Open(START); Days(START, START + 3);
     wchar_t summary[SUMMARY_CAPACITY] = {};
     Check("conveyors_give_power_six_workdays_once", Is(DayOf(&plant, START + 1), POWER_FUEL_STOCK, 48) &&
-          !PowerSummary(&g_view.history, summary) && wcsstr(summary, L"6.0 days"));
+          !PowerSummary(&g_view, summary) && wcsstr(summary, L"6.0 days"));
 
     // Run the same physical layout through the heating collector, including its
     // transaction denominator, daily publication and the panel's own calculation.
@@ -449,6 +449,97 @@ void ConnectedFuel()
     const auto runway = HeatFuelRunway(&visible);
     Check("conveyors_give_heat_six_workdays_once", ok && visible.days[1].fuelCapacity == 970 &&
           runway.known && runway.stock == 48 && runway.workdays == 6);
+
+    // A live heat plant and a live power plant, 40 t/day each, sharing 100 t.
+    // Port 6 is still a duplicate. A third plant uses another fuel from this same store.
+    NewTown("SharedFuel");
+    static House power, other;
+    static Type powerType, otherType;
+    static Recipe powerRecipe, otherRecipe;
+    static const int oil[] = { OIL };
+    InitType(&powerType, "power_coal", PF_POWER_PLANT, 20, 0);
+    InitType(&otherType, "power_oil", PF_POWER_PLANT, 20, 0);
+    SetRecipe(&powerType, &powerRecipe, 1, electricity, 1, coal);
+    SetRecipe(&otherType, &otherRecipe, 1, electricity, 1, oil);
+    Place(&power, &powerType, 11.0f); Place(&other, &otherType, 12.0f);
+    stores[0].entries[0][0].a = 100;
+    Stock(&stores[0], 0, OIL, 200);
+    buildings[1][0] = buildings[2][1] = &stores[0];
+    buildings[1][1] = &power; buildings[2][0] = &other;
+    SetVector(&power, 0xA10, ports[1], 1, 0x60);
+    SetVector(&other, 0xA10, ports[2], 1, 0x60);
+    Shelf(&power, 0, 2, 100); Stock(&power, 0, COAL, 0);
+    Shelf(&other, 0, 2, 100); Stock(&other, 0, OIL, 0);
+    Staff(&power, 10, 0); Staff(&other, 10, 0);
+    PanelTransactions oilBurn;
+    SetTransactions(&made, 1, ELECTRIC, 60, COAL, 10);
+    SetTransactions(&oilBurn, 1, ELECTRIC, 60, OIL, 10);
+    accepted.resources[1].consumed = 10;
+    context.loadState = g_load;
+    strcpy_s(context.folder, g_folder);
+    const long long first = YEAR * 365 + context.day;
+    Open(first);
+    HeatHistoryBeginDispatch(&context); HeatHistoryReporterPump();
+    LaneDispatchContext lane = {};
+    lane.contextSettled = 1; lane.loadState = g_load; lane.year = YEAR;
+    lane.elapsedWeight = context.elapsedWeight;
+    strcpy_s(lane.folder, g_folder); strcpy_s(lane.epoch, g_epoch);
+    auto dispatch = [&](int day) {
+        context.day = lane.day = day;
+        ++context.observationTick;
+        HeatHistoryBeginDispatch(&context);
+        PanelFamiliesBeginDispatch(&lane);
+        PanelFamiliesObserve(&power, &powerType, PF_POWER_PLANT, &made);
+        HeatHistoryObserveBuilding(&plant, &plantType, 70, &accepted);
+        PanelFamiliesObserve(&other, &otherType, PF_POWER_PLANT, &oilBurn);
+        HeatHistoryEndDispatch();
+        PanelFamiliesEndDispatch();
+    };
+    for (int day = 12; day <= 15; ++day) dispatch(day);
+    const bool hot = HeatHistoryCopyBuildingForPointer(&plant, &visible) &&
+        HeatFuelRunway(&visible).workdays == 1.25 && HeatFuelRunway(&visible).stock == 100;
+    Check("two_plants_share_one_fuel_supply", hot && Is(DayOf(&power, first + 1), POWER_FUEL_STOCK, 100) &&
+          PowerSummary(&g_view, summary) && wcsstr(summary, L"1.25 days (shared)") &&
+          PanelSharedRunway(&other, g_load) < 0 && PanelSharedRunway(&power, g_load + 1) < 0);
+
+    const DashboardContext oldContext = Dash::g_context;
+    Dash::Table* oldTable = Dash::g_build;
+    Dash::Table alerts = {};
+    Dash::Row row = {};
+    alerts.tab = DASHBOARD_TAB_ALERTS; alerts.rows = &row;
+    Dash::g_build = &alerts; Dash::g_context = { g_load, YEAR, context.day };
+    Dash::Building of = { &power, STATS_TEXT_DASH_TYPE_POWER };
+    Dash::Fuel(&of, NULL, 100, 40);
+    Check("shared_fuel_is_critical_before_two_days", alerts.count == 1 && row.tones[0] == Dash::TONE_CRITICAL &&
+          wcsstr(row.cells[1], L"1.25 days (shared)") && wcsstr(Dash::RowHint(&row), L"1.25 days (shared)"));
+    Dash::g_build = oldTable; Dash::g_context = oldContext;
+
+    // A plant's own 40 t give it another day, not half a day for both plants.
+    power.entries[0][0].a = 40;
+    dispatch(15);
+    const bool local = PanelSharedRunway(&power, g_load) == 2.25 && PanelSharedRunway(&plant, g_load) == 1.25;
+    power.bytes[PF_B_INACTIVE] = 1;
+    dispatch(15);
+    Check("private_fuel_and_inactive_neighbours", local && PanelSharedRunway(&plant, g_load) < 0);
+
+    // 120 / (80 + 40) at the shared store; only heat can draw the other 48 t.
+    power.bytes[PF_B_INACTIVE] = 0;
+    power.entries[0][0].a = 0;
+    ports[3][4] = 1;
+    stores[0].entries[0][0].a = 120;
+    accepted.resources[1].consumed = 20;
+    for (int day = 16; day <= 23; ++day) dispatch(day);
+    Check("only_the_same_store_shares_unequal_burn", PanelSharedRunway(&plant, g_load) == 1.6 &&
+          PanelSharedRunway(&power, g_load) == 1.0);
+    lane.elapsedWeight = 0;
+    PanelFamiliesBeginDispatch(&lane); PanelFamiliesEndDispatch();
+    const bool paused = PanelSharedRunway(&plant, g_load) == 1.6;
+    g_loadAhead = 2;
+    const bool loading = PanelSharedRunway(&plant, g_load) < 0;
+    g_loadAhead = 0;
+    strcpy_s(lane.epoch, "E2");
+    PanelFamiliesBeginDispatch(&lane); PanelFamiliesEndDispatch();
+    Check("shared_fuel_waits_for_a_settled_walk", paused && loading && PanelSharedRunway(&plant, g_load) < 0);
 }
 
 void PowerValues()
@@ -1075,7 +1166,7 @@ void JobTrips(bool trains)
     h.Home(0); h.Run(1);
     const DoJobTicket* ticket = line();
     CheckOf("a_%s_trip_from_the_office_and_back_is_a_ticket", trains, early && Says(ticket, 1, 9.0, 1, 0, 0.9, 1.75) &&
-            ticket->timedTrips == 1 && ticket->lastDeliveredOrdinal == h.Today() - (h.time % 4 ? 0 : 1) &&
+            ticket->sourceCount == 1 && ticket->timedTrips == 1 && ticket->lastDeliveredOrdinal == h.Today() - (h.time % 4 ? 0 : 1) &&
             g_jobs.ticketCount == 1 && g_jobs.officeType == (trains ? 52 : 43) && Tickets(&h.spare) == 0);
 
     h.Trip(0, &h.silo, &h.shop, FOOD, 8.49f);
@@ -1083,11 +1174,11 @@ void JobTrips(bool trains)
     CheckOf("full_and_part_%s_trips_are_told_apart", trains, Says(line(), 3, 25.99, 2, 1, 25.99 / 30, 1.75 + 5.0));
     h.Trip(0, &h.silo, &h.shop, CLOTHES, 4.0f);
     h.Trip(0, &h.silo, &h.depot, FOOD, 4.0f);
-    h.Trip(0, &h.depot, &h.shop, FOOD, 4.0f);
-    CheckOf("every_source_destination_and_good_of_a_%s_has_its_own_ticket", trains, Tickets(&h.office) == 4 &&
+    h.Trip(0, &h.depot, &h.shop, STEEL, 4.0f);
+    CheckOf("each_destination_and_good_of_a_%s_has_its_own_ticket", trains, Tickets(&h.office) == 4 &&
             Says(TicketOf(&h.office, &h.silo, &h.shop, CLOTHES), 1, 4.0, 0, 1, 0.4, 2.5) &&
             Says(TicketOf(&h.office, &h.silo, &h.depot, FOOD), 1, 4.0, 0, 1, 0.4, 2.5) &&
-            Says(TicketOf(&h.office, &h.depot, &h.shop, FOOD), 1, 4.0, 0, 1, 0.4, 2.5) && line()->tripsCount == 3);
+            Says(TicketOf(&h.office, &h.depot, &h.shop, STEEL), 1, 4.0, 0, 1, 0.4, 2.5) && line()->tripsCount == 3);
 
     // The destination took 6 of 9 t. What it did not take was not delivered, however full it was sent.
     h.Trip(2, &h.silo, &h.shop, FOOD, 9.0f, 3.0f);
@@ -1146,7 +1237,7 @@ void JobTrips(bool trains)
     auto finish = [&] {
         SetVector(&h.engines[0], PF_V_ROUTE_BEGIN, NULL, 0, 8); SetVector(&h.engines[0], PF_V_STOPS_BEGIN, NULL, 0, 1);
         h.Fill(0, { FOOD, 0.0f }); h.Run(1); h.Home(0); h.Run(1);
-        return same() && Says(TicketOf(&h.office, &h.depot, &h.shop, FOOD), 1, 4.0, 0, 1, 0.4, 2.5) &&
+        return same() && Says(TicketOf(&h.office, &h.depot, &h.shop, STEEL), 1, 4.0, 0, 1, 0.4, 2.5) &&
                Says(TicketOf(&h.office, &h.silo, &h.depot, FOOD), 1, 4.0, 0, 1, 0.4, 2.5);
     };
     h.Send(0, &h.silo, &h.shop); h.Fill(0, { FOOD, 0.0f }); h.Run(1); h.Fill(0, { FOOD, 9.0f }); h.Run(1);
@@ -1189,9 +1280,9 @@ void JobTrips(bool trains)
 
     // Of a room that is not known nobody can say how full it was. It was driven all the same.
     At<void*>(trains ? &h.wagons[0][1] : &h.engines[0], PF_V_TYPE) = &h.broken;
-    h.Trip(0, &h.depot, &h.shop, CLOTHES, 4.0f);
+    h.Trip(0, &h.depot, &h.silo, CLOTHES, 4.0f);
     At<void*>(trains ? &h.wagons[0][1] : &h.engines[0], PF_V_TYPE) = &h.body;
-    CheckOf("a_%s_trip_of_unknown_room_has_no_load", trains, Says(TicketOf(&h.office, &h.depot, &h.shop, CLOTHES), 1, 4.0, 0, 0, -1.0, 2.5));
+    CheckOf("a_%s_trip_of_unknown_room_has_no_load", trains, Says(TicketOf(&h.office, &h.depot, &h.silo, CLOTHES), 1, 4.0, 0, 0, -1.0, 2.5));
     CheckOf("a_sold_%s_takes_its_trip_with_it", trains, [&] {
         h.Send(1, &h.silo, &h.shop); h.Fill(1, { FOOD, 0.0f }); h.Run(1); h.Fill(1, { FOOD, 9.0f }); h.Run(1); h.Fill(1, { FOOD, 0.0f }); h.Run(1);
         void* const sold = h.office.machines[1];
@@ -1199,6 +1290,43 @@ void JobTrips(bool trains)
         h.office.machines[1] = sold; h.Home(1); h.Run(1); // another one at the same address
         return Says(line(), 6, 49.99, 5, 1, 52.99 / 60, 10.0);
     }());
+}
+
+// Three vehicles come home together, in source order A, B, A. The archive still
+// contains the two separate source rows a v0.9.0 player has on disk.
+void JobSources(bool trains)
+{
+    Haulage& h = g_haulage;
+    const char* folder = trains ? "SourcesRail" : "SourcesRoad";
+    h.Build(folder, trains);
+    for (int i = 0; i < 3; ++i)
+    {
+        h.Send(i, i == 1 ? &h.depot : &h.silo, &h.shop);
+        h.Fill(i, { FOOD, 0.0f });
+    }
+    h.Run(1);
+    for (int i = 0; i < 3; ++i) h.Fill(i, { FOOD, i == 1 ? 4.0f : 9.0f });
+    h.Run(1);
+    for (int i = 0; i < 3; ++i) h.Fill(i, { FOOD, 0.0f });
+    h.Run(1);
+    const long long delivered = h.Today();
+    for (int i = 0; i < 3; ++i) h.Home(i);
+    h.Run(1);
+    auto merged = [&] {
+        const DoJobTicket* job = TicketOf(&h.office, &h.silo, &h.shop, FOOD);
+        return g_jobs.ticketCount == 1 && Says(job, 3, 22, 2, 1, 22.0 / 30, 2.25) && job->sourceCount == 2 &&
+               job->timedTrips == 3 && job->lastDeliveredOrdinal == delivered;
+    };
+    CheckOf("several_sources_make_one_%s_job", trains, merged());
+    h.NextDay(); h.NextDay();
+    const bool rows = CountRows(folder, "job_tickets", "silo_grain|shop_grocerystore") == 1 &&
+                      CountRows(folder, "job_tickets", "storage_harbour|shop_grocerystore") == 1;
+    Load("Sources2"); Open(h.Today());
+    CheckOf("legacy_%s_source_rows_fold_on_reload", trains, rows && merged());
+    h.Trip(0, &h.depot, &h.shop, FOOD, 5.0f);
+    const DoJobTicket* next = TicketOf(&h.office, &h.depot, &h.shop, FOOD);
+    CheckOf("revisiting_a_%s_source_changes_only_the_latest", trains, Says(next, 4, 27, 2, 2, 27.0 / 40, 4.75) &&
+            next->sourceCount == 2 && next->lastDeliveredOrdinal > delivered);
 }
 
 // The same tickets after loads, copies and reused slots. What an office carried on a day is written
@@ -3223,7 +3351,8 @@ void ManyJobs(House* office, Truck* vehicle, Truck* wagons)
 {
     static Type types[3];
     static House places[6];
-    static const char* const names[3] = { "storage_harbour", "silo_grain", "a_definition_of_a_mod_the_player_has_since_removed" };
+    // The least full trip ends at the long-named harbour; the button must reserve its space.
+    static const char* const names[3] = { "silo_grain", "storage_harbour", "a_definition_of_a_mod_the_player_has_since_removed" };
     const long long day = YEAR * 365 + 201;
     for (int job = 0; job < 6; ++job)
     {
@@ -3265,11 +3394,11 @@ void JobPanels(bool trains)
     Away();
     h.NextDay(); h.NextDay();
     Draw(&h.office);
-    const bool none = Drew() && !Shown(L"Routes");
+    const bool none = Drew() && !Shown(L"Jobs");
     for (int i = 0; i < 2; ++i) h.Trip(i, &h.silo, &h.shop, PLANTS, 2.4f);
     for (int i = 0; i < 3; ++i) h.Trip(i, &h.depot, &h.shop, FOOD, 9.0f);
     Draw(&h.office);
-    const DrawnText* line = Find(L"Routes: 2, lowest fill: Big grain silo (Grain, 24%, 2 trips)");
+    const DrawnText* line = Find(L"Jobs: 2, lowest fill: Grocery store (Grain, 24%, 2 trips)");
     CheckOf("the_panel_says_which_%s_route_runs_least_full", trains, none && line && line->small && line->colour == PANEL_DATA_COLOUR &&
             Shown(trains ? L"Train distribution history" : L"Distribution history") && !Shown(trains ? L"Vehicles" : L"Trains") &&
             NothingOverlaps("jobs"));
@@ -3281,18 +3410,34 @@ void JobPanels(bool trains)
     for (int i = 0; i < g_textCount; ++i)
     {
         if (!g_texts[i].tooltip) continue;
-        if (!wcsncmp(g_texts[i].text, L"Covered warehouse", 17)) first = i;
-        if (!wcsncmp(g_texts[i].text, L"Big grain silo -> Grocery", 25)) second = i;
-        if (!wcsncmp(g_texts[i].text, L"Completed round trips", 21)) about = i;
+        if (!wcsncmp(g_texts[i].text, L"Grocery store, Food", 19)) first = i;
+        if (!wcsncmp(g_texts[i].text, L"Grocery store, Grain", 20)) second = i;
+        if (!wcsncmp(g_texts[i].text, L"Completed trips", 15)) about = i;
     }
     CheckOf("its_tooltip_lists_the_%s_routes", trains, first >= 0 && second > first && about > second &&
-            Told(L"by the northern bridge -> Grocery store, Food: 3 trips, avg 9.0 t (90% full: 3 full / 0 part), 2.5 d round-trip") &&
-            Told(L"Big grain silo -> Grocery store, Grain: 2 trips, avg 2.4 t (24% full: 0 full / 2 part), 2.5 d round-trip") &&
+            Told(L"by the northern bridge): 3 trips, avg 9.0 t (90% full: 3 full / 0 part), 2.5 d round-trip") &&
+            Told(L"Grocery store, Grain (from Big grain silo): 2 trips, avg 2.4 t (24% full: 0 full / 2 part), 2.5 d round-trip") &&
             BoxInside("jobs", FrameLeft(), FrameRight()));
     Away();
 
+    // Assignment titles are live even for completed jobs. The summary may trim the
+    // destination, but hover keeps the whole name and counts sources, not trips.
+    static Assignment shop;
+    Assign(&h.office, 0, &shop, &h.shop, false, true);
+    h.Trip(0, &h.depot, &h.shop, PLANTS, 2.4f);
+    wcscpy_s((wchar_t*)(h.shop.bytes + 0x114), 128, L"Corner market at the far eastern end of the industrial district by the canal");
+    Draw(&h.office);
+    line = Find(L"Jobs: 2, lowest fill: Corner");
+    bool named = line && wcsstr(line->text, L"...");
+    if (line) PointAt(line->x + 40.0f, line->y + 5.0f);
+    Draw(&h.office);
+    CheckOf("the_%s_panel_names_the_destination_and_counts_sources", trains, named &&
+            Told(L"industrial district by the canal, Grain (from 2 sources): 3 trips"));
+    Away();
+    wcscpy_s((wchar_t*)(h.shop.bytes + 0x114), 128, L"Building 123");
+
     // A name too long for the row is cut, and nothing else of it. It stays one row.
-    h.Trip(0, &h.depot, &h.silo, FOOD, 1.0f);
+    h.Trip(0, &h.silo, &h.depot, FOOD, 1.0f);
     bool one = true;
     for (int shape = 0; shape < 6; ++shape)
     {
@@ -3300,7 +3445,7 @@ void JobPanels(bool trains)
         SetDpi(scales[shape % 3]);
         Measure(shape < 3);
         Draw(&h.office);
-        line = Find(L"Routes: 3, lowest fill: Covered w");
+        line = Find(L"Jobs: 3, lowest fill: Covered w");
         const bool ok = line && wcsstr(line->text, L"... (Food, 10%, 1 trips)") && NothingOverlaps("long job");
         if (!ok) printf("  shape %d: %ls\n", shape, line ? line->text : L"no line");
         one = one && ok;
@@ -3312,21 +3457,21 @@ void JobPanels(bool trains)
     // Two months later: a route nobody drives any more is left out, until there is no other.
     for (int i = 0; i < JOB_RECENT_DAYS + 1; ++i) h.Run(4);
     Draw(&h.office);
-    const bool all = Shown(L"Routes: 3, lowest fill");
+    const bool all = Shown(L"Jobs: 3, lowest fill");
     h.Trip(0, &h.silo, &h.shop, CLOTHES, 5.0f);
     Draw(&h.office);
-    CheckOf("old_%s_routes_make_room_for_new_ones", trains, all && Shown(L"Routes: 1, lowest fill: Big grain silo (Clothes, 50%, 1 trips)"));
+    CheckOf("old_%s_routes_make_room_for_new_ones", trains, all && Shown(L"Jobs: 1, lowest fill: Grocery store (Clothes, 50%, 1 trips)"));
     // Nobody can say how full; and the tickets are off.
     h.Build(trains ? "JobPlainRail" : "JobPlainRoad", trains);
     for (int i = 0; i < 2; ++i) At<void*>(trains ? &h.wagons[0][i] : &h.engines[0], PF_V_TYPE) = &h.broken;
     h.NextDay(); h.NextDay();
     h.Trip(0, &h.silo, &h.shop, FOOD, 5.0f);
     Draw(&h.office);
-    const bool plain = Shown(L"Routes: 1, 1 trips");
+    const bool plain = Shown(L"Jobs: 1, 1 trips");
     g_statsRuntimeFeatures.doJobTickets = 0;
     Draw(&h.office);
     g_statsRuntimeFeatures.doJobTickets = 1;
-    CheckOf("%s_routes_of_unknown_loads_are_only_counted", trains, plain && Drew() && !Shown(L"Routes"));
+    CheckOf("%s_routes_of_unknown_loads_are_only_counted", trains, plain && Drew() && !Shown(L"Jobs"));
 }
 
 // --- from the panel of an office to its tickets in the dashboard -------------------------------------
@@ -3393,7 +3538,7 @@ void JobDashboard(bool trains)
     h.Trip(0, &h.silo, &h.depot, FOOD, 9.0f);
     h.NextDay();
     Draw(&h.office);
-    const DrawnText* line = Find(L"Routes: 3, lowest fill:");
+    const DrawnText* line = Find(L"Jobs: 3, lowest fill:");
     const DrawnText* button = Button();
     const bool beside = line && button && fabsf(line->y - button->y) < 1.0f && line->x + line->width < button->x - 8.0f && NothingOverlaps("tickets");
     CheckOf("the_%s_panel_has_a_button_beside_its_routes", trains, none && beside);
@@ -3411,9 +3556,9 @@ void JobDashboard(bool trains)
     ClickAt(&h.office, (left + right) * 0.5f, middle);
     DrawOverlay();
     // The one with trips that were not full first, then the busier of the others. Nothing to turn a page for.
-    const DrawnText* part = Find(L"Big grain silo -> Grocery store");
-    const DrawnText* busy = Find(L"Covered warehouse of the old river harbour");
-    const DrawnText* once = Find(L"Big grain silo -> Covered warehouse");
+    const DrawnText* part = Find(L"Grocery store");
+    const DrawnText* busy = Find(L"Food \x00B7 3 trips");
+    const DrawnText* once = Find(L"Covered warehouse");
     const DrawnText* figures = Find(L"Grain \x00B7 2 trips");
     CheckOf("the_button_opens_the_tickets_of_the_%s_office", trains, opens && DashboardIsOpen() && part && figures &&
             Shown(trains ? L"Distribution Office Rail (R0001)" : L"Distribution Office Small (D0001)") && Shown(L"Page 1/1"));
@@ -3422,13 +3567,23 @@ void JobDashboard(bool trains)
             Shown(L"Food \x00B7 1 trip") && Shown(L"90%") && Shown(L"24%") && Shown(L"9.0") && Shown(L"2.4") &&
             Shown(L"2.5") && Shown(L"3 / 0") && Shown(L"1 / 0") && Shown(L"0 / 2"));
     Dump(trains ? "tickets_rail" : "tickets_road");
+    static Assignment shop;
+    Assign(&h.office, 0, &shop, &h.shop, false, true);
+    wcscpy_s((wchar_t*)(h.shop.bytes + 0x114), 128, L"Market Square");
+    DrawOverlay();
+    const DrawnText* market = Find(L"Market Square");
+    if (market) PointAt(market->x + 5.0f, market->y + 5.0f);
+    DrawOverlay();
+    CheckOf("the_%s_dashboard_prefers_live_titles", trains, market && Shown(L"From: Big grain silo"));
+    Away();
+    At<wchar_t>(&h.shop, 0x114) = 0;
     // Another load, on its way or already there, before a tick has told the tickets of it. The office is where it
     // was, and so is its window.
     const auto nothing = [&] {
         DrawOverlay();
-        const int rows = Dash::g_tables[Dash::g_shown].count, oldDetail = Shown(L"Big grain silo") || Shown(L"Covered warehouse") || Dash::g_detail;
+        const int rows = Dash::g_tables[Dash::g_shown].count, oldDetail = Shown(L"Grocery store") || Shown(L"Covered warehouse") || Dash::g_detail;
         Draw(&h.office);
-        const int oldPanel = Shown(L"Routes"), button = Button() != NULL;
+        const int oldPanel = Shown(L"Jobs"), button = Button() != NULL;
         if (rows || oldDetail || oldPanel || button) printf("  rows=%d oldDetail=%d oldPanel=%d button=%d\n", rows, oldDetail, oldPanel, button);
         return !rows && !oldDetail && !oldPanel && !button && DashboardIsOpen();
     };
@@ -3437,13 +3592,13 @@ void JobDashboard(bool trains)
     g_loadAhead = 0;
     DashboardOpenForBuilding(&h.office, DASHBOARD_TAB_LOGISTICS);
     DrawOverlay();
-    early = early && Shown(L"Big grain silo -> Grocery store");
+    early = early && Shown(L"Grocery store");
     g_settled = false;
     early = nothing() && early;
     CheckOf("before_its_first_tick_a_load_shows_no_%s_tickets", trains, early);
     h.Still(0.0);
     DrawOverlay();
-    const bool gone = !Shown(L"Big grain silo") && !Shown(L"Covered warehouse") && DashboardIsOpen();
+    const bool gone = !Shown(L"Grocery store") && !Shown(L"Covered warehouse") && DashboardIsOpen();
     g_settled = true;
     Open(h.Today());
     // The list behind it: the office, by its kind, with a way back to the tickets. The other has none.
@@ -3465,13 +3620,13 @@ void JobDashboard(bool trains)
         if (how == 1) Dash::StandDown("a test");
         if (how == 2) g_interactionEnabled = -1;
         Draw(&h.office);
-        line = Find(L"Routes: 3, lowest fill: Big grain silo (Grain, 24%, 2 trips)");
+        line = Find(L"Jobs: 3, lowest fill: Grocery store (Grain, 24%, 2 trips)");
         plain = plain && line && !Button() && NothingOverlaps("no button");
         ClickAt(&h.office, (left + right) * 0.5f, middle);
         plain = plain && !DashboardIsOpen();
         PointAt(line ? line->x + 40.0f : 0.0f, line ? line->y + 5.0f : 0.0f);
         Draw(&h.office);
-        plain = plain && Told(L"Big grain silo -> Grocery store, Grain: 2 trips");
+        plain = plain && Told(L"Grocery store, Grain (from Big grain silo): 2 trips");
         Away();
         g_interactionEnabled = 1;
     }
@@ -3536,6 +3691,8 @@ void JobLayout()
             if (figures < (Dash::g_pages > 1 ? 4 : 6)) { fits = false; printf("  %s: %d tickets, open %d\n", name, figures, DashboardIsOpen()); }
             if (cut >= 0) // a route that is cut is told whole at the cursor
             {
+                wchar_t prefix[9];
+                wcsncpy_s(prefix, g_texts[cut].text, 8);
                 PointAt(g_texts[cut].x + 5.0f, g_texts[cut].y + 5.0f);
                 DrawOverlay();
                 wchar_t whole[1024] = {};
@@ -3545,7 +3702,7 @@ void JobLayout()
                     if (g_texts[a].x < 0.0f || g_texts[a].x + g_texts[a].width > At<int>(g_image, P_SCREEN_WIDTH) || g_texts[a].y < 0.0f ||
                         g_texts[a].y + g_texts[a].height > At<int>(g_image, P_SCREEN_HEIGHT)) fits = false;
                 }
-                if (!wcsstr(whole, L"->") || !wcschr(whole, L'%') || wcsstr(whole, L"...")) { fits = false; printf("  %s: told '%ls'\n", name, whole); }
+                if (!wcsstr(whole, prefix) || !wcschr(whole, L'%') || wcsstr(whole, L"...")) { fits = false; printf("  %s: told '%ls'\n", name, whole); }
                 ++told;
             }
             if (!fits) printf("  %s does not fit\n", name);
@@ -4084,6 +4241,8 @@ int main(int argc, char** argv)
         RailValues();
         JobTrips(false);
         JobTrips(true);
+        JobSources(false);
+        JobSources(true);
         JobHistory(false);
         JobHistory(true);
         StandValues();

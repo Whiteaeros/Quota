@@ -347,6 +347,9 @@ void PanelFamiliesRecordUnread(void* building, int type); // -1: not even the ty
 void PanelFamiliesEndDispatch(void);
 void PanelFamiliesAbortDispatch(void);
 
+// Days left under combined demand; negative when there is no measured sharing.
+double PanelSharedRunway(const void* building, long long loadState);
+
 // Live detail only, never part of a history or archive. Copy on hover: the snapshot has
 // no game pointers to follow. Type labels are resolved in the current game language.
 #define PANEL_STUCK_LIMIT 8

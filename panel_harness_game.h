@@ -26,7 +26,7 @@ FILE* g_dump;
 struct DrawnText { float x, y, width, height; unsigned long colour; bool tooltip, small; wchar_t text[320]; };
 DrawnText g_texts[512];
 int g_textCount;
-struct Line { float x0, y0, x1, y1; };
+struct Line { float x0, y0, x1, y1, thickness; };
 Line g_lines[8192];
 int g_lineCount;
 struct Control { float x, y; };
@@ -127,7 +127,7 @@ void FakeSegment(void*, const GraphSegmentCommand* command)
 {
     if (g_lineCount < 8192)
         g_lines[g_lineCount++] = { (float)command->x0, (float)command->y0, (float)command->x1,
-                                   (float)command->y1 };
+                                   (float)command->y1, command->thickness };
 }
 bool FakeExpand(void*, void*, float x, float y, bool collapsed, float)
 {

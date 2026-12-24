@@ -90,8 +90,14 @@ is `SOURCE|DESTINATION`, and its metrics are `from`, `to`, `tons:GOOD`, `trips`,
 | `loads` | how full each was, added up | trips whose room is known |
 | `workdays` | workdays there and back, added up | trips whose time is known |
 
-A load adds the rows of all days that are over in the save. The trips of the open day are written on the first
-tick of the next one, and are lost if the game is loaded before.
+A load adds the rows of all days that are over in the save. Since 0.9.1, both the trip
+observer and the archive reader group these rows by destination anchor (definition and
+position) and good within each office. Source anchors stay in the rows for provenance;
+there is no rewrite or format change. Averages use the combined sums and sample counts,
+not an average of the per-source averages. The trips of the open day are written on the
+first tick of the next one, and are lost if the game is loaded before. The office buffers
+up to 96 pending source/day rows; overflow increments `droppedDays`. The distinct-source
+counter tracks up to 48 fingerprints per ticket, without limiting its trip totals.
 
 ## Factory waste and connected stock
 
@@ -104,7 +110,10 @@ The dashboard productivity setting filters alerts, not archive rows or the panel
 
 Fuel and factory input quantities now include directly accessible supply. No connected-building
 list is saved. A change of connections affects subsequent samples, not older rows. No migration
-is needed, and summing consumer stocks can double-count a shared supply.
+is needed, and summing consumer stocks can double-count a shared supply. A shared fuel
+runway is instead computed live from the direct links and the recent burn of their users
+(up to seven measured days per plant); no addresses or ownership shares are persisted.
+Multiple on-site matches for one factory input remain unknown, even with a linked store.
 
 ## Factory water and staffing
 

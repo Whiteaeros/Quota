@@ -496,6 +496,8 @@ bool Ticketed(void* building, DoJobTicketSnapshot* out)
     {
         DoJobTicket* ticket = &out->tickets[(i * 7) % 48 % g_ticketCount]; // they lie in no order
         strcpy_s(ticket->sourceName, named[i % 3]);
+        ticket->sourceCount = i == 0 ? 2 : 1;
+        ticket->destX = 2400 + i; ticket->destZ = -1200;
         strcpy_s(ticket->destName, named[(i / 3 + 1) % 3]);
         strcpy_s(ticket->resourceName, goods[i % 3]);
         ticket->tripsCount = (9999 - i * 100) * g_manyTrips;
@@ -878,10 +880,10 @@ void Tickets()
     g_manyTrips = 2; // short place names; the complete route fits without an ellipsis
     DashboardOpenForBuilding(g_ticketsOf[0], DASHBOARD_TAB_LOGISTICS);
     Away(); Fresh();
-    const DrawnText* route = Find(L"Silo ->");
+    const DrawnText* route = Find(L"Shop Small");
     bool fits = route && !wcsstr(route->text, L"...") && Shown(L"19998 trips");
     if (route) { PointAt(route->x + 3, route->y + 5); Frame(); }
-    Check("uncut_tickets_explain_the_trip", fits && !Told(L"Silo ->") && !Told(L"19998 trips") && !Told(L"1234.4") &&
+    Check("uncut_tickets_explain_the_trip", fits && Told(L"From: 2 sources") && !Told(L"Shop Small") && !Told(L"19998 trips") && !Told(L"1234.4") &&
           !Told(L"100%") && !Told(L"12.3") && Told(L"85%") && Told(L"Last delivery:") &&
           Shown(L"Avg (t)") && Shown(L"Fill %") && Shown(L"Cycle (d)"));
     void* moved[] = { g_ticketsOf[1], g_ticketsOf[0] };
@@ -1513,16 +1515,46 @@ bool InsideParchment(const char* scene)
         printf("  %s: outside parchment %.1f %.1f %.1f x %.1f\n", scene, r.x, r.y, r.width, r.height);
         return false;
     };
-    for (int i = 0; i < Dash::g_hitCount; ++i) if (!inside(Dash::g_hits[i])) return false;
+    for (int i = 0; i < Dash::g_hitCount; ++i)
+        if (Dash::g_hits[i].kind != Dash::HIT_TITLE && !inside(Dash::g_hits[i])) return false;
     for (int i = 0; i < g_textCount; ++i) if (!g_texts[i].tooltip && !inside(g_texts[i])) return false;
     for (int i = 0; i < g_quadCount; ++i)
     {
         const Quad& q = g_quads[i];
         if (q.tip || q.color.r == Dash::kBorder[0]) continue;
         if (q.color.r == Dash::kPaper[0] && q.width == Dash::g_width && q.height == Dash::g_height) continue;
+        // Title and underline run to the edge of the baked strip, checked below.
+        if ((q.color.r == Dash::kTitle[0] || q.color.r == Dash::kDark[0]) && q.width > Dash::g_width * 0.9f) continue;
         if (!inside(q)) return false;
     }
     return true;
+}
+
+bool TitleFits()
+{
+    const Dash::Hit *title = NULL, *close = NULL;
+    for (int i = 0; i < Dash::g_hitCount; ++i)
+    {
+        const auto& hit = Dash::g_hits[i];
+        if (hit.kind == Dash::HIT_TITLE) title = &hit;
+        if (hit.kind == Dash::HIT_CLOSE) close = &hit;
+        if (hit.kind == Dash::HIT_TAB && (!title || hit.y < title->y + title->height - 0.01f)) return false;
+    }
+    if (!title || !close || close->x <= title->x || close->x + close->width >= title->x + title->width ||
+        close->y <= title->y || close->y + close->height >= title->y + title->height) return false;
+    // Map the painted quad back to texture pixels. No old red at either edge,
+    // no paint beyond the parchment, and the entire title can be dragged.
+    for (int i = 0; i < g_quadCount; ++i)
+    {
+        const auto& q = g_quads[i];
+        if (q.color.r != Dash::kTitle[0]) continue;
+        const float left = (q.x - Dash::g_x) * 1024 / Dash::g_width, top = (q.y - Dash::g_y) * 850 / Dash::g_height;
+        const float right = left + q.width * 1024 / Dash::g_width, bottom = top + q.height * 850 / Dash::g_height;
+        return fabsf(left - 13) < 0.01f && fabsf(right - 1006) < 0.01f && top >= 25 && top <= 36.01f && bottom >= 76.99f &&
+            fabsf(q.x - title->x) < 0.01f && fabsf(q.y - title->y) < 0.01f && fabsf(q.width - title->width) < 0.01f &&
+            fabsf(q.height - title->height) < 0.01f;
+    }
+    return false;
 }
 
 bool CheckFilters(int tab, const char* scene)
@@ -1562,6 +1594,7 @@ bool CheckFilters(int tab, const char* scene)
 }
 
 static const struct { int width, height; float dpi; } kScreens[] = {
+    { 2560, 1600, 1.0f }, { 2560, 1600, 1.5f }, { 2560, 1600, 2.0f },
     { 1920, 1080, 1.0f }, { 1920, 1080, 1.5f }, { 1920, 1080, 2.0f }, { 1280, 720, 1.0f }, { 1280, 720, 1.5f }, { 1280, 720, 2.0f } };
 
 // Exercise the live snapshot, not just the historical parked averages. These are
@@ -1942,7 +1975,7 @@ void Layouts()
     DashboardSetDrillDown(StatsJobTicketLine); // which also takes its place in the list
     bool inside = true, fits = true, whole = true, boxes = true, rows = true, estimated = true, tickets = true, figures = true;
     int told = 0, long_ = 0;
-    bool filters = true, centered = true, settings = true, parchment = true;
+    bool filters = true, centered = true, settings = true, parchment = true, title = true;
     for (int pass = 0; pass < 2; ++pass) // asking the font, and without it
     {
         Measure(pass == 0);
@@ -1951,6 +1984,12 @@ void Layouts()
             Screen(screen.width, screen.height, screen.dpi);
             CloseIt();
             OpenIt();
+            const int maxRows = Dash::g_config.maxRows;
+            Dash::g_config.maxRows = 40;
+            Frame();
+            title = TitleFits() && OnScreen("tall window") && InsideParchment("tall window") && title;
+            Dash::g_config.maxRows = maxRows;
+            Frame();
             for (int tab = 0; tab < 4; ++tab)
             {
                 Turn(tab);
@@ -1974,6 +2013,7 @@ void Layouts()
                     if (pass) estimated = OnScreen(scene) && estimated;
                     inside = OnScreen(scene) && inside;
                     parchment = InsideParchment(scene) && parchment;
+                    title = TitleFits() && title;
                     fits = TextsFit(scene) && fits;
                     whole = NothingIsCut(scene) && whole;
                     // Every row that is there, and what it says.
@@ -2052,10 +2092,12 @@ void Layouts()
                 for (int i = 1; i < g_textCount; ++i)
                 {
                     if (!wcschr(g_texts[i].text, 0xB7) || !wcsstr(g_texts[i - 1].text, L"...")) continue;
+                    wchar_t prefix[9];
+                    wcsncpy_s(prefix, g_texts[i - 1].text, 8);
                     PointAt(g_texts[i - 1].x + 5, g_texts[i - 1].y + 5); Frame();
                     wchar_t tip[2048] = {};
                     for (int j = 0; j < g_textCount; ++j) if (g_texts[j].tooltip) wcscat_s(tip, 2048, g_texts[j].text);
-                    if (!wcsstr(tip, L"->") || wcsstr(tip, L"...") || wcsstr(tip, L"1234.4") || wcsstr(tip, L"12.3")) figures = false;
+                    if (!wcsstr(tip, prefix) || wcsstr(tip, L"...") || wcsstr(tip, L"1234.4") || wcsstr(tip, L"12.3")) figures = false;
                     ++long_;
                     break;
                 }
@@ -2070,6 +2112,7 @@ void Layouts()
     Check("settings_fit_at_every_scale", settings);
     Check("the_window_stays_on_the_screen", inside);
     Check("the_window_contents_stay_inside_the_parchment", parchment);
+    Check("the_title_covers_the_native_strip", title);
     Check("every_text_has_its_own_place_in_the_window", fits);
     Check("figures_and_headings_are_never_cut", whole);
     Check("every_row_has_a_box_and_it_is_on_the_screen", boxes && told > 200);
@@ -2167,7 +2210,7 @@ void Dragging()
 }
 
 // --- to a building, and more about it ------------------------------------------------------------------
-int Jobs(void* building, int line, wchar_t* out, size_t capacity)
+int Jobs(void* building, int line, wchar_t* out, size_t capacity, const DoJobTicket**)
 {
     if (building != g_building) return -1;
     _snwprintf_s(out, capacity, _TRUNCATE, L"Job %d: steel to the mill", line + 1);
@@ -2534,6 +2577,62 @@ void LiveBuildings()
     CloseIt();
 }
 
+// Use the sorted ticket snapshot and a live building outside the office's assignments.
+void TicketJumps()
+{
+    static char shop[LANE_DEFINITION_CAPACITY] = "shop_small", other[LANE_DEFINITION_CAPACITY] = "mill";
+    void* destination = Place();
+    At<void*>(destination, 0x318) = shop;
+    At<float>(destination, 0x3A0) = 600.25f;
+    At<float>(destination, 0x3A8) = -300.0f;
+    g_ticketsOf[0] = g_building;
+    DashboardSetDrillDown(StatsJobTicketLine);
+    Away(); Fresh();
+    PressText(L"Jobs");
+    Away(); Frame();
+    const bool hint = Shown(StatsText(STATS_TEXT_DASH_JUMP_HINT));
+    g_cameraCalls = 0;
+    // Second row: the first is a different shop with the same definition.
+    PressText(L"9899 trips");
+    Check("jobs_go_to_the_displayed_destination", g_cameraCalls == 3 && fabsf(g_moved[0] - 600.25f) < 0.01f &&
+          fabsf(g_moved[2] + 300.0f + g_moved[1] * 4.0f / 3.0f) < 0.01f && Dash::g_detail == g_building);
+    g_cameraCalls = 0;
+    PressText(L"9999 trips"); // other coordinates
+    At<void*>(destination, 0x318) = other;
+    PressText(L"9899 trips"); // replacement on the same plot
+    At<void*>(destination, 0x318) = shop;
+    At<unsigned char>(destination, PF_B_DEMOLISHED) = 1;
+    PressText(L"9899 trips");
+    At<unsigned char>(destination, PF_B_DEMOLISHED) = 0;
+    At<void**>(g_image, DB_GAME + 0x11BC0) = g_standing + g_placeCount;
+    PressText(L"9899 trips"); // still readable, no longer listed
+    ListPlaces();
+    Check("jobs_ignore_missing_or_demolished_destinations", !g_cameraCalls && DashboardState() == 1);
+    Dash::g_config.clickToJump = 0;
+    PressText(L"9899 trips");
+    Check("jobs_respect_the_jump_switch", hint && !g_cameraCalls && !Shown(StatsText(STATS_TEXT_DASH_JUMP_HINT)));
+    Dash::g_config.clickToJump = 1;
+    Dash::g_cameraKnown = false;
+    PressText(L"9899 trips");
+    Check("jobs_require_the_known_camera", !g_cameraCalls && !Shown(StatsText(STATS_TEXT_DASH_JUMP_HINT)));
+    Dash::g_cameraKnown = true;
+    PressText(L"< Back");
+    Away(); Frame();
+    Check("back_returns_to_the_office_page", !Dash::g_detail && Dash::g_focus == g_building && Shown(L"Office 02") && Shown(L"Page 2/2"));
+    PressText(L"Jobs");
+    Away(); Frame();
+    const DrawnText* line = Find(L"9899 trips");
+    if (line) PointAt(line->x + 1, line->y + 1);
+    g_cameraCalls = 0;
+    ++g_now.loadState;
+    g_down[0] = true; Frame(); g_down[0] = false; Frame();
+    Check("a_jobs_click_cannot_cross_a_load", line && !g_cameraCalls && !Dash::g_detail);
+    --g_now.loadState;
+    DashboardSetDrillDown(NULL);
+    g_ticketsOf[0] = NULL;
+    Away(); Fresh();
+}
+
 void Buildings()
 {
     Empty();
@@ -2581,6 +2680,7 @@ void Buildings()
     PressText(L"Office 02");
     Check("the_jump_can_be_switched_off", g_cameraCalls == 0);
     Dash::g_config.clickToJump = 1;
+    TicketJumps();
     OfTheRepublicBefore();
     OutOfSight();
     CloseIt();
@@ -2958,10 +3058,10 @@ void TwoThreads()
 
     // Even from the very edge beside the close button, in one turn of the render loop.
     const float edge = Dash::g_x + Dash::g_width - DB_PAD_X - 1.0f;
-    PointAt(edge, Dash::g_y + DB_PAD + 1.0f);
+    PointAt(edge, Dash::g_y + 20.0f);
     g_down[0] = true;
     quiet = captured();
-    PointAt(edge - 103.0f, Dash::g_y + DB_PAD - 55.0f);
+    PointAt(edge - 103.0f, Dash::g_y - 36.0f);
     quiet = captured() && quiet;
     g_down[0] = false;
     Look();

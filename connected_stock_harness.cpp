@@ -48,7 +48,7 @@ void Connect(int i, House* source, int side)
     }
 }
 
-bool Sample(double expected)
+bool Sample(double expected, bool observed = true)
 {
     FactorySample sample = {};
     sample.building = &tailor;
@@ -62,11 +62,11 @@ bool Sample(double expected)
     ref.inputs[0].nominalRate = 10;
     ref.inputs[0].unitKind = STATS_UNIT_MASS;
     StatsRenderDailyFrame day = {};
-    day.stockInputCount = 1;
+    day.stockInputCount = sample.stockObserved[0] ? 1 : 0;
     day.stockInputs[0].quantity = (float)sample.inputStock[0];
     const bool shortOfFabric = StatsFactoryDayLimit(&ref, &day, NULL) == FACTORY_LIMIT_INPUT_SHORT;
-    return sample.stockComplete && sample.stockObserved[0] && !sample.outputStockObserved[0] &&
-           sample.inputStock[0] == expected && shortOfFabric == (expected == 0);
+    return sample.stockComplete && sample.stockObserved[0] == observed && !sample.outputStockObserved[0] &&
+           sample.inputStock[0] == expected && shortOfFabric == (observed && expected == 0);
 }
 }
 
@@ -127,5 +127,22 @@ int main()
     Field<int>(warehouse.record, 0x90) = 2;
     ok &= !ConnectedStock::Read(&tailor, oil, false).found;
     printf("CHECK only_usable_distinct_suppliers=%d\n", (int)ok);
-    return ok ? 0 : 1;
+    // One empty connected store must not turn two ambiguous, full on-site stores into zero.
+    Connect(0, &warehouse, 0);
+    Field<int>(warehouse.record, 0x90) = 0;
+    warehouse.entry = { fabric, 0 };
+    tailor.entry.amount = 40;
+    BYTE local[2][0xE0];
+    Entry second = { fabric, 40 };
+    for (auto& record : local) memcpy(record, tailor.record, sizeof(record));
+    Range(local[1], 0, &second, sizeof(second));
+    Range(&tailor, 0x970, local, sizeof(local));
+    links[0][0x141] = 0;
+    bool ambiguous = Sample(0, false);
+    links[0][0x141] = 1;
+    ambiguous &= Sample(0, false);
+    Range(&tailor, 0x970, local, 0);
+    ambiguous &= Sample(0); // the lone empty warehouse really is a known zero
+    printf("CHECK ambiguous_stock_stays_unknown=%d\n", (int)ambiguous);
+    return ok && ambiguous ? 0 : 1;
 }

@@ -27,7 +27,7 @@ HARNESS = "wave2_panel_harness.cpp"
 # stats_render.cpp is absent on purpose: the harness includes it.
 SOURCES = (
     "stats_localization.cpp", "heat_probe.cpp", "heat_history.cpp", "heat_transaction_probe.cpp",
-    "history_persistence.cpp", "history_binning.cpp", "storage_span_ring.cpp", "mine_history.cpp",
+    "history_persistence.cpp", "history_binning.cpp", "storage_span_ring.cpp", "mine_history.cpp", "mine_render.cpp",
     "tsm_util.cpp", "water_history.cpp", "water_probe.cpp", "building_lane.cpp",
     "panel_families.cpp", "do_job_tickets.cpp", "stats_dashboard.cpp",
     "station_history.cpp",
@@ -41,6 +41,29 @@ FAMILY = "panel_families.cpp"
 
 # name -> (source, [(anchor, replacement)], claims that must go red)
 MUTATIONS = {
+    "mine_spark_fixed_x": (RENDER, [
+        ("anchor = baseX + width - dpi * 90.0f;", "anchor = baseX + dpi * 575.0f;"),
+    ], ("mine_spark_right_anchored",)),
+    "mine_spark_covers_scrollbar": (RENDER, [
+        ("right = anchor < limit ? anchor : limit;", "right = anchor;"),
+    ], ("mine_spark_clear_of_scrollbar_and_workers",)),
+    "mine_spark_factory_height_hits_workers": (RENDER, [
+        ("plotHeight = dpi * 19.0f;", "plotHeight = dpi * 44.0f;"),
+    ], ("mine_spark_clear_of_scrollbar_and_workers",)),
+    "mine_spark_title_has_rule": (RENDER, [
+        ("PanelLabel(font, plotX, titleY, plotWidth, dpi * 18, dpi, PANEL_LABEL_COLOUR,",
+         "PanelHeading(font, plotX, titleY, plotWidth, dpi * 18, dpi,"),
+    ], ("mine_spark_has_no_rule_or_growth",)),
+    "mine_spark_no_hover": (RENDER, [
+        ("TooltipHitPoint(g_mineSeriesScratch, count, plotX, plotY, plotWidth, plotHeight,",
+         "TooltipHitPoint(g_mineSeriesScratch, 0, plotX, plotY, plotWidth, plotHeight,"),
+    ], ("mine_spark_daily_date_and_tonnes",)),
+    "mine_spark_accepts_forestry": ("mine_render.cpp", [
+        ("g_config.depositMask & MINE_DEPOSIT_MASK_ORE_GRAVEL", "g_config.depositMask"),
+    ], ("mine_spark_excludes_forestry_and_wells",)),
+    "mine_spark_accepts_wells": ("mine_render.cpp", [
+        ("g_config.mineType != 7 || *(int*)(typeDesc + T_BUILDING_TYPE) != 7", "false"),
+    ], ("mine_spark_excludes_forestry_and_wells",)),
     "panel_expanders_drift_right": (RENDER, [
         ("return chartX - dpi * 20.0f;", "return chartX;"),
     ], ("heat_history_button_on_left", "water_history_button_on_left", "sewage_history_button_on_left",
@@ -137,6 +160,15 @@ MUTATIONS = {
     "page_is_never_clamped": (RENDER, [
         ("    if (state->seriesPage > last) state->seriesPage = last;\n", ""),
     ], ("storage_page_follows_the_goods",)),
+    "a_shared_pool_has_a_zero_limit": (RENDER, [
+        ("presentCount > 0 && StorageHasCapacity(latestCapacity)", "presentCount > 0"),
+    ], ("shared_storage_has_no_invented_capacity",)),
+    "the_bus_fill_stroke_straddles_the_rules": (RENDER, [
+        ("const float inset = isPercent ?", "const float inset = false ?"),
+    ], ("bus_fill_stroke_stays_inside_the_rules",)),
+    "old_bus_fill_values_exceed_the_axis": (RENDER, [
+        ("isPercent ? BusFillPercent(stored) : stored;", "stored;"),
+    ], ("bus_fill_label_matches_the_bounded_summary", "bus_fill_stroke_stays_inside_the_rules")),
     "drawn_gaps_pass_for_readings": (RENDER, [
         ("    if (!point->present || !point->observedDays)\n", "    if (!point->present)\n"),
     ], ("station_tooltip_tells_a_drawn_zero_from_a_measured_one",)),

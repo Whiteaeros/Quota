@@ -16,6 +16,7 @@
 
 #include "heat_history.h"
 #include "water_history.h"
+#include "mine_render.h"
 #define HeatHistoryCopyBuildingForPointer FakeHeatCopy
 #define WaterHistoryCopyBuildingForPointer FakeWaterCopy
 bool FakeHeatCopy(void* building, HeatRenderBuilding* out);
@@ -276,6 +277,45 @@ float DrawStore(bool interactive = true)
     float bottom = 600.0f;
     bool ok = StatsRenderDrawStorageHistory(g_window, g_window, &g_store, interactive, &bottom);
     return ok ? bottom : -1.0f;
+}
+
+void SharedStorage()
+{
+    SetDpi(1.0f);
+    OpenWindow(5);
+    Away();
+    memset(g_chartInteraction, 0, sizeof(g_chartInteraction));
+    memset(&g_store, 0, sizeof(g_store));
+    g_store.loadState = g_store.logicalId = g_store.generation = 1;
+    g_store.resourceCount = 1;
+    g_store.resources[0].unitKind = STORAGE_UNIT_MASS;
+    strcpy_s(g_store.resources[0].name, 64, "waste_plastic");
+    g_store.dayCount = 2;
+    const double capacities[] = { 0.0, 0.001, 1.0 };
+    bool honest = true;
+    for (double capacity : capacities)
+    {
+        for (int i = 0; i < 2; ++i)
+        {
+            StorageRenderDay& day = g_store.days[i];
+            day.year = 1983; day.day = 180 + i; day.complete = 1;
+            day.values[0].present = 1;
+            day.values[0].quantity = 0.4;
+            day.values[0].capacity = capacity;
+        }
+        honest = DrawStore(false) > 600.0f && honest;
+        bool bar = false, scale = false;
+        for (int i = 0; i < g_textCount; ++i)
+            if (!wcscmp(g_texts[i].text, L"0.4")) scale = true;
+        for (int i = 0; i < g_lineCount; ++i)
+            if (g_lines[i].thickness == 4.0f && g_lines[i].x1 - g_lines[i].x0 == 44.0f) bar = true;
+        if (capacity == 1.0)
+            honest = honest && bar && Shown(L"Waste Plastic  0.4 / 1.0 t  (40% full)");
+        else
+            honest = honest && !bar && scale && Shown(L"Waste Plastic  0.4 t") && !Shown(L"% full") &&
+                     !Shown(L"Most often full:");
+    }
+    Check("shared_storage_has_no_invented_capacity", honest);
 }
 
 void Storage()
@@ -615,6 +655,126 @@ void Select(int domain, int preset, int first, int last)
     state->customEndOrdinal = 1984 * 365 + last;
 }
 
+// A compact trace is independent of the full chart's range. Exercise actual
+// graph submissions and text, including unequal date spacing and a gap.
+void MineSparkline(const TsmHost& host)
+{
+    const StatsRuntimeFeatures saved = g_statsRuntimeFeatures;
+    g_statsRuntimeFeatures.fullChart = 0;
+    static MineRenderBuilding mine;
+    mine.logicalId = 15;
+    mine.unitKind = STATS_UNIT_MASS;
+    strcpy_s(mine.resource, sizeof(mine.resource), "coal");
+    mine.dayCount = 4;
+    for (int i = 0; i < mine.dayCount; ++i)
+    {
+        MineRenderDay& day = mine.days[i];
+        day.year = 1984;
+        day.day = i == 0 ? 0 : i == 1 ? 2 : i == 2 ? 6 : 10;
+        day.extractedValid = day.complete = 1;
+        day.extracted = i == 1 ? 12.375 : (double)i;
+    }
+    float bottom = 0;
+    auto draw = [&](int hover = 1) {
+        Begin();
+        return StatsRenderDrawMineHistory(g_window, g_window, &mine, hover, 0, &bottom);
+    };
+    Away();
+    bool placed = true, clear = true, plain = true;
+    for (int i = 0; i < 5; ++i)
+    {
+        const float dpi = 1.0f + (i % 3) * 0.5f;
+        SetDpi(dpi);
+        OpenWindow(7);
+        // Also shift the right edge to catch a fixed X that happens to fit at 665.
+        const float width = (i >= 3 ? 720.0f : 665.0f) * dpi;
+        At<float>(g_window, W_WIDTH) = width;
+        // Last pass: offX hasn't caught up with width, so the physical frame wins.
+        if (i != 4) At<float>(g_window, W_OFFX) = 27.5f * dpi - width * 0.5f;
+        At<float>(g_window, W_OFFY) = 23.0f * dpi;
+        const float x = At<float>(g_window, W_X) + At<float>(g_window, W_OFFX);
+        const float y = At<float>(g_window, W_Y) + At<float>(g_window, W_OFFY);
+        const float right = i == 4 ? FrameRight() - 46 * dpi : x + width - 90 * dpi;
+        const bool drawn = draw();
+        const DrawnText* label = Find(L"Extraction");
+        const bool visible = drawn && label && g_lineCount > 0;
+        placed &= visible && label->y >= y + 59 * dpi && label->y + label->height < y + 81 * dpi &&
+            g_lines[0].x0 == right - 130 * dpi && g_lines[g_lineCount - 1].x1 == right;
+        clear &= visible && InsideTheFrame("mine") && label->x >= x + 440 * dpi;
+        plain &= visible && g_lineCount == 3 && g_textCount == 1 && bottom == 600.0f;
+        for (int j = 0; j < g_lineCount; ++j)
+        {
+            const Line& line = g_lines[j];
+            plain &= line.y0 >= y + 81 * dpi && line.y1 >= y + 81 * dpi;
+            clear &= line.x0 >= x + 440 * dpi && line.x1 + 2 * dpi < TextRight() &&
+                     line.y0 + 2 * dpi < y + 105 * dpi && line.y1 + 2 * dpi < y + 105 * dpi;
+        }
+    }
+    Check("mine_spark_right_anchored", placed);
+    Check("mine_spark_clear_of_scrollbar_and_workers", clear);
+    Check("mine_spark_has_no_rule_or_growth", plain);
+
+    SetDpi(1.0f);
+    OpenWindow(7);
+    const float left = At<float>(g_window, W_X) + At<float>(g_window, W_OFFX) + 445;
+    At<float>(g_window, W_WIDTH) = 0;
+    Check("mine_spark_before_frame_pass", draw() && g_lineCount == 3 && g_lines[0].x0 == left);
+    At<float>(g_window, W_WIDTH) = 665;
+    PointAt(left + 26, 50 + 90);
+    draw();
+    const bool exact = Told(L"3. January 1984: 12.375 t/day");
+    draw(0);
+    Check("mine_tooltips_off_keeps_only_the_trace", !g_ttHave && !Told(L"January") && g_lineCount == 3);
+    mine.days[2].extractedValid = 0;
+    PointAt(left + 78, 50 + 90);
+    draw();
+    const bool missing = Told(L"7. January 1984: no full day data");
+    // The detailed chart uses multi-day averages. Its refill must not change
+    // the day and value already hit on the compact trace.
+    for (int i = 0; i <= 210; ++i) MineSpanRingAdd(&mine.span, 1983, i, 1, 99.0);
+    g_statsRuntimeFeatures.fullChart = 1;
+    PointAt(left + 26, 50 + 90);
+    draw();
+    Check("mine_spark_daily_date_and_tonnes", exact && missing && bottom > 600 &&
+          Shown(L"day averages") && Told(L"3. January 1984: 12.375 t/day"));
+    Away();
+
+    // The extraction builder serves several families. Capture the actual hook
+    // on a blank fake image; with no published history only mines can collect.
+    static void (*panel)(void*, void*);
+    static TsmHost fake;
+    fake = host;
+    fake.installInlineHook = [](void*, void* hook, void** original, const unsigned char*, size_t, const char*) {
+        panel = (void (*)(void*, void*))hook;
+        *original = (void*)+[](void*, void*) {};
+        return 1;
+    };
+    MineRenderConfig config = {};
+    config.hookEnabled = 1;
+    config.depositMask = 0xFFFFFFFFu; // even a permissive ini cannot admit forestry
+    config.expect = g_image + 0x7C4190;
+    config.expectLength = 14;
+    MineRenderInit(&fake, g_image, (void*)FakePrint, &config);
+    Check("mine_render_off_skips_the_hook", !MineRenderInstall() && !panel);
+    config.renderEnabled = 1;
+    MineRenderInit(&fake, g_image, (void*)FakePrint, &config);
+    const bool ready = MineRenderInstall() && panel;
+    g_statsRuntimeFeatures.fullChart = 0;
+    auto draws = [&](int type, int deposit, int hidden = 0) {
+        OpenWindow(type);
+        At<int>(g_type, 0x370) = deposit;
+        At<unsigned char>(g_window, W_HIDDEN) = (unsigned char)hidden;
+        Begin();
+        if (ready) panel(g_window, g_window);
+        return g_textCount || g_lineCount;
+    };
+    Check("mine_spark_coal_collects_without_growth", ready && draws(7, 2) && Shown(L"Extraction") &&
+          Shown(L"Collecting...") && MineRenderGetHealth().panelsDrawn == 1 && At<float>(g_window, W_BOTTOM) == 600);
+    Check("mine_spark_excludes_forestry_and_wells", ready && !draws(7, 4) && !draws(7, 8) &&
+          !draws(0x5C, 2) && !draws(0x5C, 9) && !draws(7, 2, 1));
+    g_statsRuntimeFeatures = saved;
+}
+
 void Months()
 {
     static const int types[3] = { HEAT_PLANT_TYPE, 97, 98 };
@@ -750,6 +910,56 @@ void Months()
 }
 
 // --- station --------------------------------------------------------------------------------
+
+void BusFill()
+{
+    memset(g_chartInteraction, 0, sizeof(g_chartInteraction));
+    memset(&g_store, 0, sizeof(g_store));
+    g_store.loadState = g_store.logicalId = g_store.generation = 1;
+    g_store.resourceCount = 1;
+    strcpy_s(g_store.resources[0].name, 64, STATION_FLOW_NAME_FILL);
+    // A real 100% plateau and a value beyond the axis from an old archive.
+    const double samples[] = { 0, 50, 100, 100, 115 };
+    g_store.dayCount = 5;
+    for (int i = 0; i < g_store.dayCount; ++i)
+    {
+        StorageRenderDay& day = g_store.days[i];
+        day.year = 1983; day.day = 181 + i; day.complete = 1;
+        day.values[0].present = 1;
+        day.values[0].quantity = samples[i];
+    }
+    bool inside = true, bounded = true;
+    const float scales[] = { 0.75f, 1.0f, 1.5f };
+    for (float dpi : scales)
+    {
+        SetDpi(dpi);
+        OpenWindow(1);
+        Away();
+        Begin();
+        float bottom = 600.0f;
+        bool drawn = StatsRenderDrawStationHistory(g_window, g_window, &g_store, 0, &bottom);
+        bounded = bounded && drawn && Shown(L"Bus fill  100% full") && Shown(L"Avg bus fill: 100%");
+        const DrawnText* top = NULL;
+        for (int i = 0; i < g_textCount; ++i)
+            if (!wcscmp(g_texts[i].text, L"100%")) top = &g_texts[i];
+        int segments = 0;
+        for (int i = 0; top && i < g_lineCount; ++i)
+        {
+            const Line& line = g_lines[i];
+            if (line.thickness != 3.25f * dpi) continue;
+            ++segments;
+            const float radius = line.thickness * 0.5f;
+            const float low = top->y + STATION_H_GRAPH * dpi;
+            inside = inside && line.y0 - radius >= top->y && line.y1 - radius >= top->y &&
+                     line.y0 + radius <= low && line.y1 + radius <= low;
+            if (segments == 1) inside = inside && line.y1 == (low + top->y) * 0.5f;
+            if (segments == 3) inside = inside && line.y0 - radius == top->y && line.y1 == line.y0;
+        }
+        inside = inside && segments == 4;
+    }
+    Check("bus_fill_stroke_stays_inside_the_rules", inside);
+    Check("bus_fill_label_matches_the_bounded_summary", bounded);
+}
 
 void Station()
 {
@@ -1175,8 +1385,11 @@ int main(int argc, char** argv)
     if (!strcmp(g_language, "en"))
     {
         Formatting();
+        SharedStorage();
         Storage();
+        MineSparkline(host);
         Months();
+        BusFill();
         Station();
         Utilities();
         if (argc > 4) DispatchTest::Run(host, argv[4]);

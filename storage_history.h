@@ -149,9 +149,12 @@ struct StorageSpanValue
 
 // Empty is a day that reads 0.0 on the panel. Full is where the factory panel warns.
 inline bool StorageDayIsEmpty(double quantity) { return quantity < 0.05; }
+// Shared pools can report stock without a per-good allocation. A limit that
+// reads 0.0 at panel precision cannot describe a useful fill percentage.
+inline bool StorageHasCapacity(double capacity) { return capacity >= 0.05; }
 inline bool StorageDayIsFull(double quantity, double capacity)
 {
-    return capacity > 0.0 && quantity >= capacity * 0.95;
+    return StorageHasCapacity(capacity) && quantity >= capacity * 0.95;
 }
 
 struct StorageSpanBucket

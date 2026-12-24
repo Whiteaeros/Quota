@@ -39,6 +39,55 @@ using Ptr = const unsigned char*;
 const int MAX_PORTS = 64;
 struct Stock { double quantity, capacity; bool found; };
 
+// One simulation walk, shared by heat and power. These addresses are only keys;
+// neither the graph nor a division of physical stock belongs in the archive.
+const int MAX_PLANTS = 64 + 32; // power lane + HEAT_HISTORY_MAX_BUILDINGS
+struct Plant
+{
+    const void* building;
+    double local, burn, days;
+    bool shared;
+};
+struct Draw
+{
+    const void* supplier;
+    const void* fuel;
+    Plant* plant;
+    double quantity;
+};
+struct FuelWalk
+{
+    Plant plants[MAX_PLANTS];
+    Draw draws[MAX_PLANTS * MAX_PORTS];
+    int count, used;
+
+    Plant* Find(const void* building)
+    {
+        for (int i = 0; i < count; ++i)
+            if (plants[i].building == building) return &plants[i];
+        return NULL;
+    }
+};
+inline FuelWalk walk; // reset by PanelFamiliesBeginDispatch, finished after HeatHistoryEndDispatch
+
+// As in the panel, an idle day is a zero; an unmeasured day is not.
+template<class History, class Burn>
+static void RecordBurn(const History& history, Burn burn)
+{
+    Plant* plant = walk.Find(history.building);
+    if (!plant) return;
+    double total = 0.0;
+    int count = 0;
+    for (int i = history.dayCount - 1; i >= 0 && count < 7; --i)
+    {
+        const double value = burn(history.days[i]);
+        if (!_finite(value) || value < 0.0) continue;
+        total += value;
+        ++count;
+    }
+    if (count && _finite(total)) plant->burn = total / count;
+}
+
 template<class T> static T Get(Ptr p, size_t offset) { return *(const T*)(p + offset); }
 
 // Each vector is checked before following even its first pointer. Reject torn ranges.
@@ -162,7 +211,7 @@ static void Add(Ptr supplier, unsigned modes, Ptr resource, bool factories, Stoc
     }
 }
 
-static Stock Read(const void* owner, const void* resource, bool factories)
+static Stock Read(const void* owner, const void* resource, bool factories, double localFuel = -1.0)
 {
     Stock total = {};
     __try
@@ -172,7 +221,7 @@ static Stock Read(const void* owner, const void* resource, bool factories)
         int count = Vector(building, CS_PORTS, CS_PORT_STRIDE, MAX_PORTS, ports);
         // Merge parallel routes before testing storage kinds: the first route may
         // not carry this resource, and a second usable route must not double it.
-        struct Source { Ptr supplier; unsigned modes; } sources[MAX_PORTS];
+        struct Source { Ptr supplier; unsigned modes; Stock stock; } sources[MAX_PORTS];
         int used = 0;
         for (int i = 0; i < count; ++i)
         {
@@ -186,7 +235,24 @@ static Stock Read(const void* owner, const void* resource, bool factories)
             sources[j].modes |= 1u << kind;
         }
         for (int i = 0; i < used; ++i)
-            Add(sources[i].supplier, sources[i].modes, (Ptr)resource, factories, total);
+        {
+            Source& source = sources[i];
+            Add(source.supplier, source.modes, (Ptr)resource, factories, source.stock);
+            total.quantity += source.stock.quantity;
+            total.capacity += source.stock.capacity;
+            total.found |= source.stock.found;
+        }
+        // Register only after the entire link walk succeeded. No partial claim on a fault.
+        if (localFuel >= 0.0 && total.found && walk.count < MAX_PLANTS && !walk.Find(owner) &&
+            Get<float>(building, CS_COMPLETE) >= 1.0f && !building[CS_DEMOLISHED] &&
+            !building[PF_B_INACTIVE] && !Get<Ptr>(building, PF_B_REBUILD_JOB))
+        {
+            Plant* plant = &walk.plants[walk.count++];
+            *plant = { owner, localFuel };
+            for (int i = 0; i < used; ++i)
+                if (sources[i].stock.found)
+                    walk.draws[walk.used++] = { sources[i].supplier, resource, plant, sources[i].stock.quantity };
+        }
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {

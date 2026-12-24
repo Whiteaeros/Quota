@@ -16,6 +16,7 @@
 #include <limits.h>
 #include <math.h>
 #include "connected_stock.h"
+#include <algorithm>
 #include <string.h>
 
 const char* const kServiceGoods[SERVICE_GOODS] = { "food", "meat", "clothes", "eletronics", "alcohol" };
@@ -317,18 +318,18 @@ LaneOutcome ReadPower(const void* building, const void* typeDesc, LaneSample* sa
         // Power out of nothing means the fuel went by unseen. That is not a measured zero.
         if (fuel && (burned > 0.0 || !(made > 0.0))) Measure(sample, POWER_FUEL, burned / g_weight);
     }
+    if (!ReadStaff(building, typeDesc, true, sample, POWER_STAFF, POWER_ENGINEERS)) return LANE_UNREADABLE;
+    const double factor = At<float>(building, g_config.factorOffset);
+    if (!FiniteNonnegative(factor)) return LANE_UNREADABLE;
+    Measure(sample, POWER_FACTOR, factor);
     if (fuel)
     {
         double stock = 0.0;
         if (!ReadShelves(building, [&](const void* resource, double quantity, double) {
                 if (resource == fuel) stock += quantity; })) return LANE_UNREADABLE;
-        stock += ConnectedStock::Read(building, fuel, false).quantity;
+        stock += ConnectedStock::Read(building, fuel, false, stock).quantity;
         Measure(sample, POWER_FUEL_STOCK, stock);
     }
-    if (!ReadStaff(building, typeDesc, true, sample, POWER_STAFF, POWER_ENGINEERS)) return LANE_UNREADABLE;
-    const double factor = At<float>(building, g_config.factorOffset);
-    if (!FiniteNonnegative(factor)) return LANE_UNREADABLE;
-    Measure(sample, POWER_FACTOR, factor);
     return LANE_SAMPLED;
 }
 
@@ -536,8 +537,16 @@ struct StuckOffice
     bool sourcesHadStock;
     EmptyTarget empty[PANEL_EMPTY_LIMIT];
 };
+// Live details from one complete building walk, including shared fuel runways.
+struct SharedFuel
+{
+    int count;
+    struct { const void* building; double days; } entries[ConnectedStock::MAX_PLANTS];
+};
 struct StuckFrame
 {
+    SharedFuel fuel;
+    char epoch[LANE_EPOCH_CAPACITY];
     long long loadState;
     int count;
     StuckOffice offices[3 * 128]; // capacities of the road, rail and technical lanes
@@ -554,9 +563,65 @@ StuckOffice* NextOffice()
     return g_writing->count < (int)_countof(g_writing->offices) ? &g_writing->offices[g_writing->count] : NULL;
 }
 
+void SharedRunways()
+{
+    using namespace ConnectedStock;
+    SharedFuel& result = g_writing->fuel;
+    result.count = 0;
+    if (!g_writing->loadState) return;
+    // A pause takes no heat samples. Keep the estimate from this same load.
+    if (g_weight == 0.0 && g_published->loadState == g_writing->loadState &&
+        !strncmp(g_published->epoch, g_writing->epoch, sizeof(g_writing->epoch)))
+    {
+        result = g_published->fuel;
+        return;
+    }
+    if (!(_finite(g_weight) && g_weight > 0.0) || walk.count < 2) return;
+    // Heat supplied its rates when publishing. Power days are available after LaneEndDispatch.
+    static LaneRecentBuilding recent;
+    BuildingLane* power = PanelFamilyLane(PANEL_FAMILY_POWER);
+    for (int i = 0; i < LaneSlots(power); ++i)
+        if (LaneCopyRecent(power, i, &recent) > 0 && recent.loadState == g_writing->loadState)
+            RecordBurn(recent, [](const LaneDay& day) { return day.values[POWER_FUEL].quantity; });
+
+    // Only this store's consumers compete for its stock. Local and private stores
+    // last at the plant's own rate; neither is divided by a neighbour's burn.
+    for (int i = 0; i < walk.count; ++i)
+    {
+        Plant& plant = walk.plants[i];
+        if (plant.burn > 0.0) plant.days = plant.local / plant.burn;
+    }
+    std::sort(walk.draws, walk.draws + walk.used, [](const Draw& a, const Draw& b) {
+        if (a.supplier != b.supplier) return (ULONG_PTR)a.supplier < (ULONG_PTR)b.supplier;
+        return (ULONG_PTR)a.fuel < (ULONG_PTR)b.fuel;
+    });
+    for (int first = 0; first < walk.used; )
+    {
+        int end = first;
+        double burn = 0.0;
+        while (end < walk.used && walk.draws[end].supplier == walk.draws[first].supplier &&
+               walk.draws[end].fuel == walk.draws[first].fuel)
+            burn += walk.draws[end++].plant->burn;
+        for (int i = first; i < end; ++i)
+        {
+            Plant& plant = *walk.draws[i].plant;
+            if (plant.burn <= 0.0) continue;
+            plant.days += walk.draws[i].quantity / burn;
+            if (burn > plant.burn) plant.shared = true;
+        }
+        first = end;
+    }
+    for (int i = 0; i < walk.count; ++i)
+    {
+        const Plant& plant = walk.plants[i];
+        if (plant.shared && _finite(plant.days)) result.entries[result.count++] = { plant.building, plant.days };
+    }
+}
+
 void PublishStuck(bool complete)
 {
-    if (!complete) g_writing->count = 0;
+    if (complete) SharedRunways();
+    else g_writing->fuel.count = g_writing->count = 0;
     AcquireSRWLockExclusive(&g_stuckLock);
     StuckFrame* old = g_published;
     g_published = g_writing;
@@ -1280,8 +1345,10 @@ int PanelFamilyCopyEmptyTargets(int family, void* building, PanelEmptyTarget* ou
 
 void PanelFamiliesBeginDispatch(const LaneDispatchContext* context)
 {
+    ConnectedStock::walk.count = ConnectedStock::walk.used = 0;
     g_writing->count = 0;
     g_writing->loadState = context->contextSettled ? context->loadState : 0;
+    memcpy(g_writing->epoch, context->epoch, sizeof(g_writing->epoch));
     g_weight = context->elapsedWeight;
     for (int family = 0; family < PANEL_FAMILIES; ++family)
         LaneBeginDispatch(PanelFamilyLane(family), context);
@@ -1332,6 +1399,23 @@ void PanelFamiliesAbortDispatch(void)
 {
     for (int family = 0; family < PANEL_FAMILIES; ++family) LaneAbortDispatch(PanelFamilyLane(family));
     PublishStuck(false);
+}
+
+double PanelSharedRunway(const void* building, long long loadState)
+{
+    long long settled = 0;
+    if (!building || !loadState || !g_stuckLoad || !g_stuckLoad(&settled) || settled != loadState) return -1.0;
+    double days = -1.0;
+    AcquireSRWLockShared(&g_stuckLock);
+    if (loadState == g_published->loadState)
+        for (int i = 0; i < g_published->fuel.count; ++i)
+            if (g_published->fuel.entries[i].building == building)
+            {
+                days = g_published->fuel.entries[i].days;
+                break;
+            }
+    ReleaseSRWLockShared(&g_stuckLock);
+    return days;
 }
 
 void PanelFamiliesReporterPump(void)

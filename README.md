@@ -8,6 +8,16 @@ Adds a day-by-day history for individual buildings. Quota records daily building
 
 ---
 
+## How to Use
+
+- **Per-building charts:** Click any supported building and scroll down (expand **Detailed charts** or **History** where shown). New saves show *Collecting...* until one full in-game day finishes.
+- **Exact readings & zoom:** Hover any graph line or sparkline for the exact date and value; use the date buttons (`This month`, `Last month`, `This year`, `Custom`, `All`) to zoom.
+- **Republic Dashboard (`F8`):** Press **F8** anytime (even with no windows open) to open or close the dashboard; press **Esc** or **X** to close, drag by the title bar to move it.
+- **Investigate fast:** Click any column header to sort (including **Town**), hover any row for details/stuck vehicles/empty targets, click a row to jump the camera straight to that building, and click **Jobs** (or **Tickets** on a DO panel) to inspect destination delivery stats — clicking any destination row in **Jobs** jumps the camera there too.
+- **Customize live:** Open the **Settings** tab inside F8 to tweak alert thresholds, productivity floor, missing-worker %, or language (`AUTO` / `EN` / `RU` / `PL` / `DE` / `ZH_CN`) and hit **Save**.
+
+---
+
 ## Screenshots
 
 ### F8 Republic Dashboard
@@ -39,10 +49,10 @@ Every feature and tooltip switch lives in `plugins/stats.ini` under `[features]`
 | 1 | **Factories** (6) | Compact top-right output sparkline + expandable Detailed charts: output, inputs (including directly connected storages/factories), manual worker-cap aware staffing, power, waste-full bottleneck, per-building water supply & quality |
 | 2 | **Warehouses** (5) | Per-good daily stock, days empty/full, multi-good pager |
 | 3 | **Passenger stations** (1) | Waiting, net served, alighted, gave up, average bus fill, carried past |
-| 4 | **Ore & gravel mines** (7) | Daily extraction and running total extracted |
-| 5 | **Heating plants** (70) | Heat generated, fuel burned & stock (incl. connected fuel storage), fuel runway, staff, output rate |
+| 4 | **Ore & gravel mines** (7) | Compact top-right extraction sparkline + daily extraction history and running total |
+| 5 | **Heating plants** (70) | Heat generated, fuel burned & stock (incl. shared connected fuel storage runway), staff, output rate |
 | 6 | **Water & sewage treatment** (97, 98) | Volume processed, staff, output rate |
-| 7 | **Power plants** (17) | Electricity generated, fuel burned & stock (incl. connected fuel storage & tiny nuclear burn precision), staff, output rate |
+| 7 | **Power plants** (17) | Electricity generated, fuel burned & stock (incl. shared connected fuel storage runway & tiny nuclear burn precision), staff, output rate |
 | 8 | **Shops & public services** (3, 4, 10, 22, 23, 24, 25) | Visitors served & waiting, staff, goods sold-out % |
 | 9 | **Agro-farms** (9) | Crops in store & fields, growth, machines, workers |
 | 10 | **Road distribution offices** (43) | Vehicles out, carrying cargo, avg fill, Full (`≥85%`) / Part / Empty load splits, named vehicles parked with cargo, empty unload targets & whether source warehouses had stock |
@@ -51,7 +61,7 @@ Every feature and tooltip switch lives in `plugins/stats.ini` under `[features]`
 | 13 | **Construction offices** (12, incl. helicopter CO) | Vehicles out, hauler Full / Part / Empty load splits, worker bus seat fill, mechanisms out |
 | 14 | **Train distribution offices** (52) | Trains out, carrying cargo, Full / Part / Empty splits, pooled yard wagons parked with cargo, empty targets |
 
-- **DO Job Tickets (`do_job_tickets`):** Tracks up to 48 recurring `(Source → Destination · Good)` routes per Road & Train DO (trips, tonnes/trip, fill %, full vs. part loads, round-trip days) with a `[Tickets]` button that opens the full list in the dashboard.
+- **DO Destination Job Tickets (`do_job_tickets`):** Groups up to 48 recurring deliveries per Road & Train DO by `(Destination · Good)` across all pickup sources (trips, tonnes/trip, fill %, full vs. part loads, round-trip days, pickup source(s) on hover) with a `[Tickets]` button that opens the full list in the dashboard (clicking any destination row jumps the camera straight there).
 - **In-Game F8 Dashboard (`dashboard`):** Five tabs — **Alerts**, **Logistics**, **Production** (`1d / 7d / 30d` & Republic Totals), **Civic & waste**, and **Settings** (tune alert thresholds live and save to `stats.ini`). Uses player-renamed building titles, sorts by **Town**, hides unfinished/demolished buildings, and clicks any row to jump the camera.
 - **5 Languages included (`plugins/lang/`):** English (`en`), Russian (`ru`), Polish (`pl`), German (`de`), and Simplified Chinese (`zh_cn`). Defaults to English; set `language = auto` in F8 Settings or `stats.ini` to match the game across all 20 supported WRSR languages. *(Simplified Chinese requires WRSR itself set to Chinese so the game loads its Chinese bitmap font.)*
 
@@ -83,7 +93,6 @@ Quota **never writes into your save files** and **never alters simulation state*
 
 - **Blank gaps in charts:** Days not observed from start to end are left blank rather than faked as zeros. The last 64 days are exact; older ranges are multi-day averages.
 - **Estimates:** Container-stand trash generated/collected and farm crop totals are estimated from observed stock changes. Factory water supply tracks how often the local buffer met recipe demand, not metered pipe flow.
-- **Mines:** Mines show the full Extraction chart at the bottom of the panel (no top-right compact sparkline yet).
 - **Not covered:** Rail construction offices (28), demolition offices (106), incinerators (no fuel chart), universities, churches, hotels, attractions, prisons, orphanages, courts, police, and fire stations.
 - **Save-lineage note:** Saving over a slot previously used by another republic stays isolated for all universal-hook families and factories even when switched off; warehouses, stations, mines, and heating plants must be enabled when saving to link their lineage (`PERSISTENCE_MAINTENANCE.md` has the technical details).
 

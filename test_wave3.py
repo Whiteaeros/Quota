@@ -57,8 +57,18 @@ def EACH(*claims):
 
 # name -> (source, [(anchor, replacement)], claims that must go red)
 MUTATIONS = {
+    "plants_claim_the_whole_store": (FAMILY, [
+        ("plant.days += walk.draws[i].quantity / burn;", "plant.days += walk.draws[i].quantity / plant.burn;"),
+    ], ("two_plants_share_one_fuel_supply", "shared_fuel_is_critical_before_two_days", "private_fuel_and_inactive_neighbours",
+        "only_the_same_store_shares_unequal_burn")),
+    "shared_fuel_survives_load": (FAMILY, [
+        (" || settled != loadState) return -1.0;", ") return -1.0;"),
+    ], ("shared_fuel_waits_for_a_settled_walk",)),
+    "dashboard_ignores_shared_fuel": (WINDOW, [
+        ("burned > 0.0 ? PanelSharedRunway(of->building, g_context.loadState) : -1.0", "-1.0"),
+    ], ("shared_fuel_is_critical_before_two_days",)),
     "power_has_only_its_own_coal": (FAMILY, [
-        ("        stock += ConnectedStock::Read(building, fuel, false).quantity;", ""),
+        ("        stock += ConnectedStock::Read(building, fuel, false, stock).quantity;", ""),
     ], ("conveyors_give_power_six_workdays_once",)),
     "heat_has_only_its_own_coal": ("heat_history.cpp", [
         ("        *quantity += supply.quantity;", ""),
@@ -592,10 +602,29 @@ MUTATIONS = {
     "the_way_out_is_the_whole_trip": (JOBS, [
         ("    trip->workdays += g_context", "    if (!load.laden) trip->workdays += g_context"),
     ], EACH("a_{}_trip_from_the_office_and_back_is_a_ticket")),
-    "every_job_is_the_same": (JOBS, [
-        ("            ticket->destX == destination->qx && ticket->destZ == destination->qz &&\n", ""),
+    "source_still_splits_jobs": (JOBS, [
+        ("    if (slot < 0) slot = ClaimTicket(annex, destination, good);",
+         "    if (slot < 0 || annex->tickets[slot].sourceX != source->qx) slot = ClaimTicket(annex, destination, good);"),
+    ], EACH("several_sources_make_one_{}_job", "legacy_{}_source_rows_fold_on_reload")),
+    "archive_keeps_only_one_source_row": (JOBS, [
+        ("if (annex) AddTrips((Annex*)annex,", "if (annex && FindTicket((Annex*)annex, &destination, good) < 0) AddTrips((Annex*)annex,"),
+    ], EACH("legacy_{}_source_rows_fold_on_reload")),
+    "all_rows_use_the_last_source": (JOBS, [
+        ("source->definition, JOB_SEPARATOR, ticket->destName", "ticket->sourceName, JOB_SEPARATOR, ticket->destName"),
+    ], EACH("legacy_{}_source_rows_fold_on_reload")),
+    "each_change_is_a_new_source": (JOBS, [
+        ("while (i < ticket->sourceCount && annex->sources[slot][i] != key)", "while (i < ticket->sourceCount)"),
+    ], EACH("several_sources_make_one_{}_job", "revisiting_a_{}_source_changes_only_the_latest")),
+    "every_destination_is_the_same": (JOBS, [
+        ("if (ticket->destX == destination->qx && ticket->destZ == destination->qz &&", "if ("),
         ("            strcmp(ticket->destName, destination->definition) == 0) return i;", "            true) return i;"),
-    ], EACH("every_source_destination_and_good_of_a_{}_has_its_own_ticket")),
+    ], EACH("each_destination_and_good_of_a_{}_has_its_own_ticket")),
+    "every_good_is_the_same": (JOBS, [
+        ("            strcmp(ticket->resourceName, good) == 0 &&\n", ""),
+    ], EACH("each_destination_and_good_of_a_{}_has_its_own_ticket")),
+    "a_job_ignores_renames": (WINDOW, [
+        ("!strcmp(live, definition) && Dash::CustomName(building, out)", "false"),
+    ], EACH("the_{}_panel_names_the_destination_and_counts_sources", "the_{}_dashboard_prefers_live_titles")),
     "an_unread_tick_is_overlooked": (JOBS, [("        if (!read) trip->phase = PHASE_LOST;\n", "")],
         EACH("a_{}_not_seen_all_the_way_is_no_trip")),
     "unwatched_time_is_overlooked": (JOBS, [
@@ -637,7 +666,7 @@ MUTATIONS = {
         ("load.band == LOAD_PART ? load.fill : -1.0;", "load.band == LOAD_PART ? load.fill : 1.0;"),
     ], EACH("a_{}_trip_of_unknown_room_has_no_load", "{}_routes_of_unknown_loads_are_only_counted")),
     "tickets_are_not_written": (JOBS, [
-        ("            !LanePushEvent(g_lane, office, &event)) return;\n", "            false) return;\n"),
+        ("            !LanePushEvent(g_lane, office, &event)) break;\n", "            false) break;\n"),
     ], EACH("{}_tickets_come_back_with_the_save")),
     "a_new_day_is_begun_over_the_last": (JOBS, [
         ("    FlushDays(building); // before a trip that ends now begins the new day of its ticket\n", ""),
@@ -705,7 +734,7 @@ MUTATIONS = {
         ("    if (a->partTrips != b->partTrips) return a->partTrips > b->partTrips;\n", ""),
     ], EACH("{}_tickets_are_listed_with_their_figures")),
     "a_ticket_is_only_a_route": (RENDER, [
-        ('    _snwprintf_s(out, capacity, _TRUNCATE, L"%ls\\t%ls\\n%ls", route, numbers, hint);\n', '    _snwprintf_s(out, capacity, _TRUNCATE, L"%ls", route);\n'),
+        ('    _snwprintf_s(out, capacity, _TRUNCATE, L"%ls\\t%ls\\n%ls\\n%ls", destination, numbers, from, hint);\n', '    _snwprintf_s(out, capacity, _TRUNCATE, L"%ls", destination);\n'),
     ], (*EACH("{}_tickets_are_listed_with_their_figures"), "tickets_fit_the_window_at_every_scale")),
     "an_office_without_tickets_has_an_empty_page": (RENDER, [
         ("    if (!count) return -1; // an office", "    if (!count) return 0; // an office"),
@@ -1004,7 +1033,11 @@ class Wave3(unittest.TestCase):
         original = (ROOT / "stats.cpp").read_text(encoding="utf-8")
         anchor = "        sample->inputStock[recipe] += supply.quantity;"
         self.assertEqual(original.count(anchor), 1)
-        for folder, code, expected in (("linked", original, 1), ("unlinked", original.replace(anchor, ""), 0)):
+        guard = "        if (matches[recipe] > 1) { sample->stockObserved[recipe] = 0; continue; }"
+        self.assertEqual(original.count(guard), 1)
+        for folder, code, expected, ambiguous in (
+                ("linked", original, 1, 1), ("unlinked", original.replace(anchor, ""), 0, 1),
+                ("ambiguous", original.replace(guard, ""), 1, 0)):
             directory = self.workspace / folder
             directory.mkdir()
             shutil.copyfile(ROOT / harness, directory / harness)
@@ -1014,7 +1047,8 @@ class Wave3(unittest.TestCase):
             self.toolchain.link([self.object(s) for s in (harness, *HARNESS_SOURCES)], exe)
             done = self.toolchain.run(exe)
             self.assertIn(f"CHECK fabric_prevents_false_shortage={expected}", done.stdout)
-            self.assertEqual(done.returncode, 1 - expected, done.stdout + done.stderr)
+            self.assertIn(f"CHECK ambiguous_stock_stays_unknown={ambiguous}", done.stdout)
+            self.assertEqual(done.returncode, 1 - (expected and ambiguous), done.stdout + done.stderr)
 
     def test_every_claim_holds(self):
         completed, checks = self.run_harness("fixed", {}, "en")
@@ -1074,7 +1108,7 @@ class Widths(unittest.TestCase):
         ("parked_with_cargo", "12.3 / 150", "wagons"),
     )
     SUMMARIES = (
-        ("runway", "123", "1234.5", "12.3"), ("runway_idle", "12345.6", "7"), ("water_summary", "1234.5", "31", "1234.5"),
+        ("runway_shared", "123.45"), ("runway", "123", "1234.5", "12.3"), ("runway_idle", "12345.6", "7"), ("water_summary", "1234.5", "31", "1234.5"),
         ("power_summary", "1234.5", "30", "1234.5"), ("goods_never_gone", "30"), ("service_summary", "123.4", "500", "12.3"),
         ("farm_summary", "1234.5", "5000", "1234.5"), ("distribution_summary_parked", "12.3", "50"),
         ("distribution_summary_gone", "100", "12.3", "50"), ("distribution_summary", "12.3", "50", "100"),

@@ -4226,14 +4226,13 @@ bool StatsRenderDrawStorageHistory(void* game, void* windowPointer,
         wchar_t name[64] = {};
         FriendlyResourceName(descriptor->name, name, sizeof(name) / sizeof(name[0]));
         const wchar_t* unit = StockUnit(descriptor->unitKind);
-        double occupancy = latestCapacity > 0.0
-            ? latestQuantity * 100.0 / latestCapacity : 0.0;
+        const bool haveCapacity = presentCount > 0 && StorageHasCapacity(latestCapacity);
         float titleY = laneTop + dpi * 112.0f * (float)visible;
         float graphX = x + dpi * 58.0f;
         float graphY = titleY + dpi * 26.0f;
         float graphWidth = dpi * 464.0f;
         float graphHeight = dpi * 62.0f;
-        if (presentCount > 0 && latestCapacity > 0.0)
+        if (haveCapacity)
             FillIndicator(x, graphY, graphHeight, dpi, latestQuantity / latestCapacity);
         // Hover: the lane's label row plus its graph rect, in panel-draw space.
         const float laneRight = graphX + graphWidth, laneBottom = graphY + graphHeight;
@@ -4242,23 +4241,29 @@ bool StatsRenderDrawStorageHistory(void* game, void* windowPointer,
         if (presentCount > 0 && g_ttHave && g_frameCursorY >= titleY - dpi * 4.0f &&
             g_frameCursorY <= laneBottom)
         {
-            StorageDayCounts days = CountStorageDays(&view, resource, firstDay, filteredCount);
-            wchar_t note[160];
-            StatsFormat(note, sizeof(note) / sizeof(note[0]), STATS_TEXT_STORAGE_LANE_DAYS,
-                        TextNumber(days.empty), TextNumber(days.full), TextNumber(days.days));
-            TooltipNote(TT_STORAGE_LANE, note);
+            if (haveCapacity)
+            {
+                StorageDayCounts days = CountStorageDays(&view, resource, firstDay, filteredCount);
+                wchar_t note[160];
+                StatsFormat(note, sizeof(note) / sizeof(note[0]), STATS_TEXT_STORAGE_LANE_DAYS,
+                            TextNumber(days.empty), TextNumber(days.full), TextNumber(days.days));
+                TooltipNote(TT_STORAGE_LANE, note);
+            }
             TooltipHitPoint(g_storageSeriesScratch[0], filteredCount, graphX, graphY, graphWidth,
                             graphHeight, dpi, unit, 1);
         }
-        if (presentCount > 0)
+        if (haveCapacity)
             g_printLeftUnicode(g_exeBase + P_FONTMANAGER, font, x, titleY,
                                PANEL_DATA_COLOUR, L"%ls  %.1f / %.1f %ls  (%.0f%% full)",
-                               name, latestQuantity, latestCapacity, unit, occupancy);
+                               name, latestQuantity, latestCapacity, unit, latestQuantity * 100.0 / latestCapacity);
+        else if (presentCount > 0)
+            g_printLeftUnicode(g_exeBase + P_FONTMANAGER, font, x, titleY,
+                               PANEL_DATA_COLOUR, L"%ls  %.1f %ls", name, latestQuantity, unit);
         else
             g_printLeftUnicode(g_exeBase + P_FONTMANAGER, font, x, titleY,
                                PANEL_AXIS_COLOUR, L"%ls - no data in selected period", name);
         g_printLeftUnicode(g_exeBase + P_FONTMANAGER, axisFont, x, graphY,
-                           PANEL_AXIS_COLOUR, L"%.0f", maximum);
+                           PANEL_AXIS_COLOUR, maximum > 0.0 && maximum < 1.0 ? L"%.1f" : L"%.0f", maximum);
         g_printLeftUnicode(g_exeBase + P_FONTMANAGER, axisFont, x,
                            graphY + graphHeight - dpi * 16.0f,
                            PANEL_AXIS_COLOUR, L"%ls", L"0");
@@ -4309,6 +4314,78 @@ bool StatsRenderDrawStorageHistory(void* game, void* windowPointer,
 }
 
 // --- Mine extraction lane ------------------------------------------------------
+static const C3DColor kExtractionColour = { 0.32f, 0.025f, 0.015f, 1.0f };
+
+// 2026-11-24 exe, extraction builder 0x7C4190 (after the hook's visibility
+// and ore/gravel checks). 0x7C4235..0x7C428C uses X+offX+20, Y+offY+40,
+// and Y+offY+105. The status at 0x7C5754 is another 110 to the right
+// (0x7C4385), in the 17px font. Keep the whole first line clear, and end
+// above the earliest workers row at 105, not on the 530-wide row at 129
+// (0x7C58A2..0x7C5905). The taller factory trace would reach that row.
+//
+// In mode 2, width = 665 (0x726313, stored at 0x7288D7), offX = -305
+// (0x724C69), and the scrollbar starts at content X+598 (WindowTextRoom).
+// Keep the factory's 130-wide, right-anchored trace but inset it by 90,
+// not 130: X+445..575 leaves 23 before the bar and 315 for further status
+// lines. The native builder doesn't expose their lengths; exceptional stacks
+// of long translated warnings can still run past that gutter.
+static bool DrawMineSparkline(unsigned char* window, const MineRenderBuilding* building,
+                              void* font, float baseX, float dpi, const wchar_t* name,
+                              const wchar_t* flowUnit)
+{
+    if (!Readable(window + W_Y, sizeof(float)) || !Readable(window + W_OFFY, sizeof(float)) ||
+        !Readable(window + W_WIDTH, sizeof(float))) return false;
+    const float baseY = *(float*)(window + W_Y) + *(float*)(window + W_OFFY);
+    float width = *(float*)(window + W_WIDTH);
+    if (width == 0.0f) width = dpi * 665.0f; // before the frame pass
+    if (!_finite(baseY) || !_finite(width) || width < dpi * 664.0f || width > dpi * 1024.0f)
+        return false;
+    // If the frame widens before offX changes, also respect the actual frame
+    // edge. Do not move back into the warning column to fit a broken offset.
+    const float anchor = baseX + width - dpi * 90.0f;
+    const float limit = *(float*)(window + W_X) + width * 0.5f - dpi * 46.0f;
+    const float right = anchor < limit ? anchor : limit;
+    const float plotWidth = dpi * 130.0f;
+    const float plotX = right - plotWidth;
+    if (plotX < baseX + dpi * 440.0f) return false;
+    const float titleY = baseY + dpi * 60.0f;
+    const float plotY = titleY + dpi * 21.0f;
+    const float plotHeight = dpi * 19.0f;
+    PanelLabel(font, plotX, titleY, plotWidth, dpi * 18, dpi, PANEL_LABEL_COLOUR,
+               StatsText(STATS_TEXT_EXTRACTION));
+    TooltipHitTest(TT_DOMAIN_MINE, TT_MINE_EXTRACTION, name,
+                   plotX, titleY, right, plotY + plotHeight);
+
+    // Unlike the range-selectable lane, this is the recent unbinned tail. Read
+    // the point now, before the larger chart replaces the scratch and hover range.
+    const int n = building ? building->dayCount : 0;
+    const int first = n > RENDER_HISTORY_DAYS ? n - RENDER_HISTORY_DAYS : 0;
+    const int count = n - first;
+    int present = 0;
+    double maximum = 0.0;
+    for (int i = 0; i < count; ++i)
+    {
+        const MineRenderDay& day = building->days[first + i];
+        RenderDay& point = g_mineSeriesScratch[i];
+        point = {};
+        point.year = day.year;
+        point.day = day.day;
+        if (!day.extractedValid) continue;
+        point.present = point.observedDays = 1;
+        point.quantity = day.extracted;
+        if (day.extracted > maximum) maximum = day.extracted;
+        ++present;
+    }
+    if (present >= 2 && DrawGraphSegments(g_mineSeriesScratch, count, plotX, plotY,
+            plotWidth, plotHeight, dpi, 0.0, maximum, &kExtractionColour, 3.25f, false, 0.0f))
+        TooltipHitPoint(g_mineSeriesScratch, count, plotX, plotY, plotWidth, plotHeight,
+                        dpi, flowUnit, SPARK_PRECISION);
+    else
+        PanelLabel(font, plotX, plotY, plotWidth, plotHeight, dpi, PANEL_DATA_COLOUR,
+                   StatsText(present < 2 ? STATS_TEXT_COLLECTING : STATS_TEXT_HISTORY_UNAVAILABLE));
+    return true;
+}
+
 // The third instance of the storage lane pattern: one extraction lane, one
 // scalar, and the shared date controls that select its daily tail or span ring.
 //
@@ -4325,8 +4402,9 @@ bool StatsRenderDrawMineHistory(void* game, void* windowPointer,
                                  int tooltipsEnabled, int interactionEnabled,
                                  float* newBottom)
 {
+    const bool full = g_statsRuntimeFeatures.fullChart != 0;
     if (!windowPointer || !newBottom || !g_printLeftUnicode ||
-        (interactionEnabled && !game) ||
+        (full && interactionEnabled && !game) ||
         (building && (building->dayCount < 0 ||
                       building->dayCount > MINE_HISTORY_RENDER_DAYS ||
                       building->span.count < 0 ||
@@ -4344,7 +4422,8 @@ bool StatsRenderDrawMineHistory(void* game, void* windowPointer,
     void* font = *(void**)(g_exeBase + P_PANEL_FONT);
     if (!_finite(dpi) || dpi < 0.25f || dpi > 8.0f || !_finite(bottom) || !font)
         return RejectMineChart(0x004, "dpi_bottom_or_font_invalid");
-    float x = *(float*)(window + W_X) + *(float*)(window + W_OFFX) + dpi * 30.0f;
+    const float baseX = *(float*)(window + W_X) + *(float*)(window + W_OFFX);
+    float x = baseX + dpi * 30.0f;
     float y = bottom + dpi * 5.0f;
     if (!_finite(x) || !_finite(y)) return RejectMineChart(0x008, "coordinates_invalid");
     // Height preflight, before a single glyph is queued. Date controls use the
@@ -4352,7 +4431,7 @@ bool StatsRenderDrawMineHistory(void* game, void* windowPointer,
     const bool controlsRequested = interactionEnabled &&
                                    g_statsRuntimeFeatures.dateControls;
     const float kMineBlockHeight = 193.0f + (controlsRequested ? 148.0f : 0.0f);
-    if (dpi * kMineBlockHeight > 1200.0f) return RejectMineChart(0x040, "height_preflight");
+    if (full && dpi * kMineBlockHeight > 1200.0f) return RejectMineChart(0x040, "height_preflight");
 
     const float scrollPixels = TooltipBeginFrame(window, TT_DOMAIN_MINE,
                                                  tooltipsEnabled != 0, NULL);
@@ -4360,8 +4439,17 @@ bool StatsRenderDrawMineHistory(void* game, void* windowPointer,
     wchar_t name[64] = {};
     FriendlyResourceName(building && building->resource[0] ? building->resource : "",
                          name, sizeof(name) / sizeof(name[0]));
-    if (!name[0]) wcscpy_s(name, sizeof(name) / sizeof(name[0]), L"Extraction");
+    if (!name[0]) wcsncpy_s(name, _countof(name), StatsText(STATS_TEXT_EXTRACTION), _TRUNCATE);
     const wchar_t* flowUnit = DailyFlowUnit(building ? building->unitKind : STATS_UNIT_UNKNOWN);
+    const bool compact = DrawMineSparkline(window, building, axisFont, baseX, dpi, name, flowUnit);
+    if (!full)
+    {
+        *newBottom = bottom;
+        TooltipProbe("mine", window, TT_DOMAIN_MINE, building ? building->logicalId : 0,
+                     tooltipsEnabled != 0);
+        TooltipEndFrame(window, dpi, font, bottom, scrollPixels);
+        return compact;
+    }
     const wchar_t* stockUnit = StockUnit(building ? building->unitKind : STATS_UNIT_UNKNOWN);
 
     if (!building || (building->dayCount < 2 && building->span.count < 2))
@@ -4542,7 +4630,6 @@ bool StatsRenderDrawMineHistory(void* game, void* windowPointer,
     DrawGraphRule(graphX, graphX + graphWidth, graphY, dpi);
     DrawGraphRule(graphX, graphX + graphWidth, graphY + graphHeight * 0.5f, dpi);
     DrawGraphRule(graphX, graphX + graphWidth, graphY + graphHeight, dpi);
-    static const C3DColor kExtractionColour = { 0.32f, 0.025f, 0.015f, 1.0f };
     bool drew = false;
     if (presentCount >= 2)
         drew = DrawGraphSegments(g_mineSeriesScratch, frameCount,
@@ -5204,6 +5291,13 @@ static bool StationLayoutSelfTest(void)
     return true;
 }
 
+// The live collector caps each sample at full. Apply the same bound to
+// archived readings before they reach the axis, value label or tooltip.
+static double BusFillPercent(double value)
+{
+    return value < 0.0 ? 0.0 : value > 100.0 ? 100.0 : value;
+}
+
 // Draws exactly the `lanes` complete lanes the plan chose, inside the box the
 // section already claimed. It never decides how many lanes fit, so a lane can be
 // neither half-drawn nor drawn outside its box. isFlow only changes the per-lane
@@ -5258,7 +5352,7 @@ static void DrawStationLaneSet(const StorageDrawView* view,
             // binned frame converts its AVERAGE once rather than averaging
             // already-converted hours - same number either way for a linear
             // scale, and this way there is only one place the units change.
-            double quantity = isHours ? StationTravelHours(stored) : stored;
+            double quantity = isHours ? StationTravelHours(stored) : isPercent ? BusFillPercent(stored) : stored;
             point->year = frameYear;
             point->day = frameDay;
             point->epochHash = 0;
@@ -5416,9 +5510,15 @@ static void DrawStationLaneSet(const StorageDrawView* view,
         // zero-filled tail now has a line to draw. plotCount only exceeds
         // presentCount when at least one day was observed (guard above).
         if (plotCount >= 2)
+        {
+            // P_GRAPH_SEGMENT centres a strip at least one pixel thick on the
+            // endpoints. Even a legitimate 100% plateau otherwise crosses the rule.
+            const float stroke = 3.25f;
+            const float inset = isPercent ? 0.5f * (stroke * dpi < 1.0f ? 1.0f : stroke * dpi) : 0.0f;
             drew = DrawGraphSegments(g_stationSeriesScratch, filteredCount,
-                graphX, graphY, graphWidth, graphHeight, dpi, 0.0, maximum,
-                &colors[visible % STATION_LANE_COLOURS], 3.25f, false, 0.0f);
+                graphX, graphY + inset, graphWidth, graphHeight - 2.0f * inset, dpi, 0.0, maximum,
+                &colors[visible % STATION_LANE_COLOURS], stroke, false, 0.0f);
+        }
         if (!drew && presentCount > 0)
             g_printLeftUnicode(g_exeBase + P_FONTMANAGER, font, graphX + dpi * 140.0f,
                                graphY + dpi * 22.0f, PANEL_AXIS_COLOUR,
@@ -6971,8 +7071,7 @@ bool StatsRenderDrawStationHistory(void* game, void* windowPointer,
                                                 firstDay, filteredCount, &haveFill);
     if (haveFill && _finite(fillPercent))
     {
-        if (fillPercent < 0.0) fillPercent = 0.0;
-        if (fillPercent > 100.0) fillPercent = 100.0;
+        fillPercent = BusFillPercent(fillPercent);
         swprintf_s(fillLine, sizeof(fillLine) / sizeof(fillLine[0]),
                    L"Avg bus fill: %.0f%%", fillPercent);
     }
@@ -7991,7 +8090,7 @@ static int FillHeatFrame(const void* source, bool span, int frame, RenderDay* co
 // How long the fuel lasts at the rate it has lately been burned. Both sides are per WORKDAY,
 // the game's production period, so the answer is in workdays and says so.
 #define RUNWAY_DAYS 7
-struct FuelRunway { bool known; double stock; double burned; double workdays; int days; };
+struct FuelRunway { bool known, shared; double stock; double burned; double workdays; int days; };
 static FuelRunway HeatFuelRunway(const HeatRenderBuilding* history)
 {
     FuelRunway runway = {};
@@ -8004,7 +8103,9 @@ static FuelRunway HeatFuelRunway(const HeatRenderBuilding* history)
         ++runway.days;
     }
     if (runway.days) runway.burned /= runway.days;
-    runway.workdays = runway.burned > 0.0 ? runway.stock / runway.burned : 0.0;
+    const double shared = PanelSharedRunway(history->building, history->loadState);
+    runway.shared = shared >= 0.0 && runway.burned > 0.0;
+    runway.workdays = runway.shared ? shared : runway.burned > 0.0 ? runway.stock / runway.burned : 0.0;
     runway.known = runway.known && runway.days > 0 && _finite(runway.workdays);
     return runway;
 }
@@ -8091,7 +8192,9 @@ static void DrawHeatHistory(void* game, unsigned char* window)
     {
         wchar_t summary[192] = {};
         FuelRunway runway = HeatFuelRunway(history);
-        if (runway.known && runway.burned > 0.0)
+        if (runway.known && runway.shared)
+            StatsFormat(summary, _countof(summary), STATS_TEXT_RUNWAY_SHARED, TextNumber(runway.workdays, 2));
+        else if (runway.known && runway.burned > 0.0)
             StatsFormat(summary, sizeof(summary) / sizeof(summary[0]), STATS_TEXT_RUNWAY,
                         TextNumber(runway.workdays, runway.workdays < 10.0 ? 1 : 0),
                         TextNumber(runway.stock, 1), TextNumber(runway.burned, 1));
@@ -8351,13 +8454,20 @@ static const StatsTextId kGoodNames[SERVICE_GOODS] = {
 };
 
 // True when the line is a warning.
-static bool PowerSummary(const LaneHistory* history, wchar_t* summary)
+static bool PowerSummary(const LaneRenderBuilding* plant, wchar_t* summary)
 {
+    const LaneHistory* history = &plant->history;
     double burned = 0.0, mean = 0.0;
     const int burnDays = RecentMean(history, POWER_FUEL, 7, &burned);
     const LaneDay* stockDay = LatestDay(history, POWER_FUEL_STOCK);
     if (burnDays && stockDay)
     {
+        const double shared = PanelSharedRunway(plant->building, plant->loadState);
+        if (shared >= 0.0 && burned > 0.0)
+        {
+            StatsFormat(summary, SUMMARY_CAPACITY, STATS_TEXT_RUNWAY_SHARED, TextNumber(shared, 2));
+            return shared < 3.0;
+        }
         const double stock = stockDay->values[POWER_FUEL_STOCK].quantity;
         const double workdays = burned > 0.0 ? stock / burned : 0.0;
         if (burned > 0.0)
@@ -8776,8 +8886,20 @@ static float JobButtonWidth(void* axisFont, float dpi)
     return width > dpi * 30.0f ? width : dpi * 30.0f;
 }
 
+static void JobSource(const void* office, const DoJobTicket* job, wchar_t (&out)[JOB_LABEL])
+{
+    if (job->sourceCount <= 1)
+    {
+        DashboardJobLabel(office, job->sourceName, job->sourceX, job->sourceZ, out);
+        return;
+    }
+    wchar_t count[16];
+    _snwprintf_s(count, _countof(count), _TRUNCATE, L"%d%ls", job->sourceCount, job->moreSources ? L"+" : L"");
+    StatsFormat(out, JOB_LABEL, STATS_TEXT_JOB_SOURCES, count);
+}
+
 // One line about the jobs of an office, and the list its tooltip has. Both stay empty when nothing is
-// known of any. The line is one row: where the name of the source is too long for it, it is cut.
+// known of any. The line is one row: where the destination is too long for it, it is cut.
 static void JobLines(unsigned char* building, void* axisFont, float room, float dpi, wchar_t* line, size_t lineCapacity,
                      wchar_t* list, size_t listCapacity)
 {
@@ -8799,15 +8921,15 @@ static void JobLines(unsigned char* building, void* axisFont, float room, float 
     const DoJobTicket* least = LeastFullJob(jobs, count);
     if (least)
     {
-        StatsBuildingLabel(least->sourceName, source, JOB_LABEL);
+        DashboardJobLabel(building, least->destName, least->destX, least->destZ, destination);
         StatsResourceLabel(least->resourceName, good, JOB_LABEL);
-        for (size_t kept = wcslen(source);; --kept)
+        for (size_t kept = wcslen(destination);; --kept)
         {
-            StatsFormat(line, lineCapacity, STATS_TEXT_JOB_ROUTES, TextNumber(count), source, good,
+            StatsFormat(line, lineCapacity, STATS_TEXT_JOB_ROUTES, TextNumber(count), destination, good,
                         ShareText(least->avgLoadRatio, false, percent), TextNumber(least->tripsCount));
             if (kept < 5 || PanelWidth(axisFont, line, dpi) <= room) break;
-            if (kept > 4 && source[kept - 5] >= 0xD800 && source[kept - 5] <= 0xDBFF) --kept;
-            wcscpy_s(source + kept - 4, JOB_LABEL - (kept - 4), L"...");
+            if (kept > 4 && destination[kept - 5] >= 0xD800 && destination[kept - 5] <= 0xDBFF) --kept;
+            wcscpy_s(destination + kept - 4, JOB_LABEL - (kept - 4), L"...");
         }
     }
     else StatsFormat(line, lineCapacity, STATS_TEXT_JOB_ROUTES_PLAIN, TextNumber(count), TextNumber(trips));
@@ -8824,10 +8946,10 @@ static void JobLines(unsigned char* building, void* axisFont, float room, float 
     {
         const DoJobTicket* job = jobs[i];
         wchar_t part[3 * JOB_LABEL + 16];
-        StatsBuildingLabel(job->sourceName, source, JOB_LABEL);
-        StatsBuildingLabel(job->destName, destination, JOB_LABEL);
+        JobSource(building, job, source);
+        DashboardJobLabel(building, job->destName, job->destX, job->destZ, destination);
         StatsResourceLabel(job->resourceName, good, JOB_LABEL);
-        StatsFormat(part, sizeof(part) / sizeof(part[0]), STATS_TEXT_JOB_TICKET, source, destination, good);
+        StatsFormat(part, sizeof(part) / sizeof(part[0]), STATS_TEXT_JOB_TICKET, destination, good, source);
         if (i) wcsncat_s(list, listCapacity, L"\n", _TRUNCATE);
         wcsncat_s(list, listCapacity, part, _TRUNCATE);
         wcsncat_s(list, listCapacity, L" ", _TRUNCATE);
@@ -8852,12 +8974,13 @@ static bool JobGoesBefore(const DoJobTicket* a, const DoJobTicket* b, long long 
 }
 
 // The dashboard's drill-down (DashboardSetDrillDown): one line for each ticket of an office. The good stands
-// with the figures, where it is not cut with a long route.
-int StatsJobTicketLine(void* building, int line, wchar_t* out, size_t capacity)
+// with the figures, where it is not cut with a long destination.
+int StatsJobTicketLine(void* building, int line, wchar_t* out, size_t capacity, const DoJobTicket** ticket)
 {
     static DoJobTicketSnapshot office; // 20 KB, too much for the game's stack
     static const DoJobTicket* jobs[JOB_TICKETS_PER_OFFICE];
     static int count;
+    if (ticket) *ticket = NULL;
     if (!out || !capacity) return -1;
     out[0] = 0;
     // Line 0 is asked for first, and the others of a frame are of the same copy.
@@ -8865,6 +8988,7 @@ int StatsJobTicketLine(void* building, int line, wchar_t* out, size_t capacity)
     {
         count = 0;
         if (!CurrentTickets(building, &office)) return -1;
+        if (line < 0 && office.ticketCount) return office.ticketCount;
         for (int i = 0; i < office.ticketCount; ++i)
         {
             int at = count++;
@@ -8875,11 +8999,10 @@ int StatsJobTicketLine(void* building, int line, wchar_t* out, size_t capacity)
     if (!count) return -1; // an office that has delivered nothing yet
     if (line < 0 || line >= count) return count;
     const DoJobTicket* job = jobs[line];
-    wchar_t source[JOB_LABEL], destination[JOB_LABEL], good[JOB_LABEL], route[2 * JOB_LABEL + 16], trips[JOB_LABEL + 32], numbers[256], percent[16];
-    StatsBuildingLabel(job->sourceName, source, JOB_LABEL);
-    StatsBuildingLabel(job->destName, destination, JOB_LABEL);
+    if (ticket) *ticket = job;
+    wchar_t source[JOB_LABEL], destination[JOB_LABEL], good[JOB_LABEL], trips[JOB_LABEL + 32], numbers[256], percent[16];
+    DashboardJobLabel(building, job->destName, job->destX, job->destZ, destination);
     StatsResourceLabel(job->resourceName, good, JOB_LABEL);
-    StatsFormat(route, sizeof(route) / sizeof(route[0]), STATS_TEXT_JOB_ROW_ROUTE, source, destination);
     StatsFormat(trips, sizeof(trips) / sizeof(trips[0]), job->tripsCount == 1 ? STATS_TEXT_JOB_ROW_TRIP : STATS_TEXT_JOB_ROW_TRIPS, good,
                 TextNumber(job->tripsCount));
     // Delimit the cells independently of translated punctuation. Keep the
@@ -8891,10 +9014,12 @@ int StatsJobTicketLine(void* building, int line, wchar_t* out, size_t capacity)
         job->timedTrips ? FineNumber(job->totalRoundTripWorkdays / job->timedTrips).text : L"-",
         job->loadSamples ? job->avgLoadRatio : -1.0);
     // Everything after the newline belongs to the hover box, never the compact row.
-    wchar_t when[96], hint[320];
+    wchar_t when[96], hint[320], from[JOB_LABEL + 32];
+    JobSource(building, job, source);
+    StatsFormat(from, _countof(from), STATS_TEXT_JOB_ROW_ROUTE, source);
     FormatOrdinalDate(job->lastDeliveredOrdinal, when, 96);
     StatsFormat(hint, 320, STATS_TEXT_JOB_ROW_HINT, when);
-    _snwprintf_s(out, capacity, _TRUNCATE, L"%ls\t%ls\n%ls", route, numbers, hint);
+    _snwprintf_s(out, capacity, _TRUNCATE, L"%ls\t%ls\n%ls\n%ls", destination, numbers, from, hint);
     return count;
 }
 
@@ -8996,7 +9121,7 @@ static void DrawFamilyPanel(void* game, unsigned char* window, int family, unsig
     const float tooltipScroll = TooltipBeginFrame(window, domain, tooltipsEnabled, NULL);
     wchar_t summary[SUMMARY_CAPACITY] = {};
     const char* summaryKey = source.lanes[0].tooltipKey;
-    const bool warning = family == PANEL_FAMILY_POWER ? PowerSummary(&found->history, summary)
+    const bool warning = family == PANEL_FAMILY_POWER ? PowerSummary(found, summary)
         : family == PANEL_FAMILY_SERVICES ? ServiceSummary(&found->history, summary)
         : family == PANEL_FAMILY_FARMS ? FarmSummary(&found->history, summary)
         : family == PANEL_FAMILY_DISTRIBUTION ? OfficeSummary(&found->history, false, summary, &summaryKey)

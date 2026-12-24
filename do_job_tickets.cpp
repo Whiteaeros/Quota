@@ -38,13 +38,24 @@ struct Tally
     double tons, ratios, workdays;
 };
 
+// Still one row per source, destination, good and day, as in v0.9.0. A ticket can now
+// contribute several rows. Keep their actual sources, not just the last one seen.
+struct Pending
+{
+    int slot;
+    Place source;
+    Tally tally;
+    long long ordinal;
+};
+
 struct Annex
 {
-    int count;
+    int count, pendingCount;
     DoJobTicket tickets[JOB_TICKETS_PER_OFFICE];
-    // What of each is not in the archive yet, all of it of the one day `pendingOrdinal`.
-    Tally pending[JOB_TICKETS_PER_OFFICE];
-    long long pendingOrdinal[JOB_TICKETS_PER_OFFICE];
+    Pending pending[2 * JOB_TICKETS_PER_OFFICE];
+    // Bounded like the ticket list. Only the count needs this set of fingerprints;
+    // totals, latest source and archive rows always use the full anchors.
+    unsigned long long sources[JOB_TICKETS_PER_OFFICE][48];
 };
 
 enum Phase
@@ -100,38 +111,44 @@ void AddTally(Tally* total, const Tally* more)
     total->workdays += more->workdays;
 }
 
-int FindTicket(const Annex* annex, const Place* source, const Place* destination, const char* good)
+int FindTicket(const Annex* annex, const Place* destination, const char* good)
 {
     for (int i = 0; i < annex->count; ++i)
     {
         const DoJobTicket* ticket = &annex->tickets[i];
-        // Another building on the same plot is another source.
-        if (ticket->sourceX == source->qx && ticket->sourceZ == source->qz &&
-            ticket->destX == destination->qx && ticket->destZ == destination->qz &&
+        // Another building on the same plot is another destination.
+        if (ticket->destX == destination->qx && ticket->destZ == destination->qz &&
             strcmp(ticket->resourceName, good) == 0 &&
-            strcmp(ticket->sourceName, source->definition) == 0 &&
             strcmp(ticket->destName, destination->definition) == 0) return i;
     }
     return -1;
 }
 
+// Leave older rows at the front for retry and preserve last-delivery order.
+void RemovePending(Annex* annex, int at)
+{
+    if (at < --annex->pendingCount)
+        memmove(annex->pending + at, annex->pending + at + 1, (annex->pendingCount - at) * sizeof(Pending));
+}
+
 // The slot of a job that has none yet: a free one, or that of the job longest without a trip.
-int ClaimTicket(Annex* annex, const Place* source, const Place* destination, const char* good)
+int ClaimTicket(Annex* annex, const Place* destination, const char* good)
 {
     int slot = 0;
     if (annex->count < JOB_TICKETS_PER_OFFICE) slot = annex->count++;
     else
         for (int i = 1; i < annex->count; ++i)
             if (annex->tickets[i].lastDeliveredOrdinal < annex->tickets[slot].lastDeliveredOrdinal) slot = i;
-    if (annex->pending[slot].trips) InterlockedIncrement64(&g_droppedDays);
+    for (int i = annex->pendingCount - 1; i >= 0; --i)
+        if (annex->pending[i].slot == slot)
+        {
+            RemovePending(annex, i);
+            InterlockedIncrement64(&g_droppedDays);
+        }
     DoJobTicket* ticket = &annex->tickets[slot];
     memset(ticket, 0, sizeof(*ticket));
-    memset(&annex->pending[slot], 0, sizeof(annex->pending[slot]));
-    strcpy_s(ticket->sourceName, sizeof(ticket->sourceName), source->definition);
     strcpy_s(ticket->destName, sizeof(ticket->destName), destination->definition);
     strcpy_s(ticket->resourceName, sizeof(ticket->resourceName), good);
-    ticket->sourceX = source->qx;
-    ticket->sourceZ = source->qz;
     ticket->destX = destination->qx;
     ticket->destZ = destination->qz;
     ticket->avgLoadRatio = -1.0;
@@ -141,9 +158,26 @@ int ClaimTicket(Annex* annex, const Place* source, const Place* destination, con
 int AddTrips(Annex* annex, const Place* source, const Place* destination, const char* good,
              const Tally* tally, long long ordinal)
 {
-    int slot = FindTicket(annex, source, destination, good);
-    if (slot < 0) slot = ClaimTicket(annex, source, destination, good);
+    int slot = FindTicket(annex, destination, good);
+    if (slot < 0) slot = ClaimTicket(annex, destination, good);
     DoJobTicket* ticket = &annex->tickets[slot];
+    unsigned long long key = 14695981039346656037ULL;
+    for (const char* at = source->definition; *at; ++at) key = (key ^ (unsigned char)*at) * 1099511628211ULL;
+    key = (key ^ (unsigned)source->qx) * 1099511628211ULL ^ (unsigned)source->qz;
+    int i = 0;
+    while (i < ticket->sourceCount && annex->sources[slot][i] != key) ++i;
+    if (i == ticket->sourceCount)
+    {
+        if (i == _countof(annex->sources[slot])) ticket->moreSources = true;
+        else annex->sources[slot][ticket->sourceCount++] = key;
+    }
+    if (ordinal >= ticket->lastDeliveredOrdinal)
+    {
+        ticket->sourceX = source->qx;
+        ticket->sourceZ = source->qz;
+        strcpy_s(ticket->sourceName, sizeof(ticket->sourceName), source->definition);
+        ticket->lastDeliveredOrdinal = ordinal;
+    }
     ticket->tripsCount += tally->trips;
     ticket->totalTons += tally->tons;
     ticket->loadRatioSum += tally->ratios;
@@ -153,12 +187,11 @@ int AddTrips(Annex* annex, const Place* source, const Place* destination, const 
     ticket->avgLoadRatio = ticket->loadSamples ? ticket->loadRatioSum / ticket->loadSamples : -1.0;
     ticket->totalRoundTripWorkdays += tally->workdays;
     ticket->timedTrips += tally->timed;
-    if (ordinal > ticket->lastDeliveredOrdinal) ticket->lastDeliveredOrdinal = ordinal;
     return slot;
 }
 
 // --- The rows of the archive ------------------------------------------------------------------------
-// One for each ticket and each day it was driven on. The two buildings are the row's definition, the
+// One per source of a ticket on each day it was driven. The two buildings are the row's definition, the
 // good is in the name of its tonnes.
 
 enum { ROW_FROM, ROW_TO, ROW_TONS, ROW_TRIPS, ROW_LOADS, ROW_WORKDAYS, ROW_METRICS };
@@ -171,7 +204,7 @@ static_assert(sizeof(JOB_GOOD_PREFIX) - 1 + JOB_GOOD_CAPACITY <= HISTORY_PERSIST
 static_assert(2 * LANE_DEFINITION_CAPACITY <= HISTORY_PERSISTENCE_DEFINITION_CAPACITY,
               "two buildings do not fit into a row's definition");
 
-bool FillEvent(const DoJobTicket* ticket, const Tally* tally, long long ordinal, LaneEvent* event)
+bool FillEvent(const DoJobTicket* ticket, const Place* source, const Tally* tally, long long ordinal, LaneEvent* event)
 {
     memset(event, 0, sizeof(*event));
     event->year = (int)(ordinal / 365);
@@ -179,7 +212,7 @@ bool FillEvent(const DoJobTicket* ticket, const Tally* tally, long long ordinal,
     event->samples = tally->trips;
     event->metricCount = ROW_METRICS;
     const double values[ROW_METRICS][2] = {
-        { ticket->sourceX + JOB_PLACE_OFFSET, ticket->sourceZ + JOB_PLACE_OFFSET },
+        { source->qx + JOB_PLACE_OFFSET, source->qz + JOB_PLACE_OFFSET },
         { ticket->destX + JOB_PLACE_OFFSET, ticket->destZ + JOB_PLACE_OFFSET },
         { tally->tons, 0.0 }, { (double)tally->trips, (double)tally->full },
         { tally->ratios, (double)tally->samples }, { tally->workdays, (double)tally->timed } };
@@ -193,7 +226,7 @@ bool FillEvent(const DoJobTicket* ticket, const Tally* tally, long long ordinal,
         metric->capacity = values[i][1];
     }
     return _snprintf_s(event->definition, sizeof(event->definition), _TRUNCATE, "%s%c%s",
-                       ticket->sourceName, JOB_SEPARATOR, ticket->destName) > 0;
+                       source->definition, JOB_SEPARATOR, ticket->destName) > 0;
 }
 
 // A whole number from 0 to `limit`.
@@ -393,13 +426,23 @@ void CountTrip(const Trip* trip, void* office)
     if (_finite(trip->workdays)) { tally.timed = 1; tally.workdays = trip->workdays; }
     const long long today = (long long)g_context.year * 365 + g_context.day;
     const int slot = AddTrips(annex, &trip->source, &trip->destination, trip->goodName, &tally, today);
-    if (annex->pending[slot].trips && annex->pendingOrdinal[slot] != today)
+    // Keep the most recent source last on replay too (A, B, A writes B then A).
+    int i = 0;
+    for (; i < annex->pendingCount; ++i)
     {
-        InterlockedIncrement64(&g_droppedDays);
-        memset(&annex->pending[slot], 0, sizeof(annex->pending[slot]));
+        const Pending* row = &annex->pending[i];
+        if (row->slot == slot && row->source.qx == trip->source.qx && row->source.qz == trip->source.qz &&
+            !strcmp(row->source.definition, trip->source.definition)) break;
     }
-    AddTally(&annex->pending[slot], &tally);
-    annex->pendingOrdinal[slot] = today;
+    if (i < annex->pendingCount)
+    {
+        if (annex->pending[i].ordinal == today) AddTally(&tally, &annex->pending[i].tally);
+        else InterlockedIncrement64(&g_droppedDays);
+        RemovePending(annex, i);
+    }
+    if (annex->pendingCount < _countof(annex->pending))
+        annex->pending[annex->pendingCount++] = { slot, trip->source, tally, today };
+    else InterlockedIncrement64(&g_droppedDays);
     InterlockedIncrement64(&g_counted);
     LaneAnnexChanged(g_lane, office);
 }
@@ -458,13 +501,16 @@ void FlushDays(void* office)
     Annex* annex = (Annex*)LaneAnnex(g_lane, office);
     const long long today = (long long)g_context.year * 365 + g_context.day;
     static LaneEvent event;
-    for (int i = 0; annex && i < annex->count; ++i)
+    if (!annex || !annex->pendingCount || annex->pending[0].ordinal == today) return;
+    int sent = 0;
+    for (; sent < annex->pendingCount; ++sent)
     {
-        if (!annex->pending[i].trips || annex->pendingOrdinal[i] == today) continue;
-        if (!FillEvent(&annex->tickets[i], &annex->pending[i], annex->pendingOrdinal[i], &event) ||
-            !LanePushEvent(g_lane, office, &event)) return;
-        memset(&annex->pending[i], 0, sizeof(annex->pending[i]));
+        const Pending* row = &annex->pending[sent];
+        if (row->ordinal == today || !FillEvent(&annex->tickets[row->slot], &row->source, &row->tally, row->ordinal, &event) ||
+            !LanePushEvent(g_lane, office, &event)) break;
     }
+    annex->pendingCount -= sent;
+    if (sent && annex->pendingCount) memmove(annex->pending, annex->pending + sent, annex->pendingCount * sizeof(Pending));
 }
 } // namespace
 
@@ -659,7 +705,7 @@ bool DoJobTicketsSelfTest(const TsmHost* host)
     strcpy_s(destination.definition, sizeof(destination.definition), "3012345678/food_factory");
     const Tally day = { 3, 2, 1, 3, 25.5, 1.25, 0.75 };
     if (AddTrips(&annex, &source, &destination, "plants", &day, 700) != 0 ||
-        !FillEvent(&annex.tickets[0], &day, 700, &event)) return false;
+        !FillEvent(&annex.tickets[0], &source, &day, 700, &event)) return false;
     HistoryPersistenceLane files = {};
     files.baseDir = "";
     files.directory = files.kind = kSpec.directory;
@@ -696,9 +742,8 @@ bool DoJobTicketsSelfTest(const TsmHost* host)
     memset(&annex, 0, sizeof(annex));
     for (int i = 0; i <= JOB_TICKETS_PER_OFFICE; ++i)
     {
-        source.qx = i;
+        destination.qx = i;
         AddTrips(&annex, &source, &destination, "plants", &day, i == 5 ? 100 : 700 + i);
     }
-    source.qx = JOB_TICKETS_PER_OFFICE;
-    return annex.count == JOB_TICKETS_PER_OFFICE && FindTicket(&annex, &source, &destination, "plants") == 5;
+    return annex.count == JOB_TICKETS_PER_OFFICE && FindTicket(&annex, &destination, "plants") == 5;
 }

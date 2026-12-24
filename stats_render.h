@@ -199,7 +199,8 @@ void StatsResourceLabel(const char* name, wchar_t* out, size_t capacity);
 // after it. Render thread. Without it there are none.
 void StatsRenderSetSettledLoad(bool (*settledLoad)(long long* loadState));
 // The job tickets of an office for the dashboard, as a DashboardDrillDown: route, tab, figures.
-int StatsJobTicketLine(void* building, int line, wchar_t* out, size_t capacity);
+struct DoJobTicket;
+int StatsJobTicketLine(void* building, int line, wchar_t* out, size_t capacity, const DoJobTicket** ticket);
 void StatsRenderInit(const TsmHost* host, unsigned char* exeBase,
                      void* printLeftUnicode, void* getString);
 bool StatsRenderInstall(void);
@@ -212,9 +213,10 @@ bool StatsRenderDrawStorageHistory(void* game, void* window,
 bool StatsRenderDrawStationHistory(void* game, void* window,
                                    const StorageRenderBuilding* building,
                                    int interactionEnabled, float* newBottom);
-// Mine (extraction-family) variant. Draws one "Extraction" lane and a "Total
-// extracted" scalar. `tooltipsEnabled` gates hover copy; `interactionEnabled`
-// gates the shared date controls and daily-tail/full-span selection.
+// Mine (extraction-family) variant. Always show the daily extraction sparkline;
+// without full_chart, return the unchanged vanilla bottom. With it, append the
+// extraction lane and total. `tooltipsEnabled` gates hover on both charts;
+// `interactionEnabled` gates the larger chart's date controls.
 bool StatsRenderDrawMineHistory(void* game, void* window,
                                  const MineRenderBuilding* building,
                                  int tooltipsEnabled, int interactionEnabled,
