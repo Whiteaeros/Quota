@@ -212,4 +212,4 @@ If all type-5 storage is part of the feature, repeat the same guarded post-hook 
 | native expand control candidate | generic ABI at `0x6F48B0`; no type-5 native precedent | high ABI, storage runtime unverified |
 | named Dev Map warehouse branch | player-assigned name cannot identify definition/subtype | unknown until runtime evidence |
 
-Static evidence comes from decompiled builders (`storage-builders.c`, `factory-panel-callers.txt`, `storage-panel-706ae0.c`) and direct Capstone disassembly of the installed executable.
+Static evidence artifacts are `<local-workspace>`, `factory-panel-callers.txt`, `storage-panel-706ae0.c`, and direct Capstone disassembly of the installed executable.

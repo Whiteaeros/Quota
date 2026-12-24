@@ -245,7 +245,7 @@ struct StorageDayHealth
     int archiveHealthy;
 };
 
-// Init performs no game calls. The host readablePtr callback is the only game-memory seam.
+// Init performs no game calls. The simulation-thread sampler guards its own reads with SEH.
 bool StorageHistoryInit(const TsmHost* host, const StorageHistoryConfig* config);
 void StorageHistorySetNativeWaterDescriptors(void* water, void* usageWater);
 void StorageHistoryReset(void);

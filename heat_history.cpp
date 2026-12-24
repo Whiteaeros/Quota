@@ -12,6 +12,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "history_reporter.h"
+#include "stats_history_index.h"
 #include <float.h>
 #include <limits.h>
 #include <math.h>
@@ -110,6 +111,20 @@ struct Series
     HeatSpanRing span;
 };
 static Series g_series[HEAT_HISTORY_MAX_BUILDINGS];
+static StatsHistoryIndex<HEAT_HISTORY_MAX_BUILDINGS,
+    StatsTrackedIndex<HEAT_HISTORY_MAX_BUILDINGS, STATS_TRACK_HEAT>> g_byAddress;
+static StatsHistoryIndex<HEAT_HISTORY_MAX_BUILDINGS> g_byPosition;
+static StatsIndex<HEAT_HISTORY_MAX_BUILDINGS> g_publishedIndex;
+static int g_firstUnused, g_firstGone;
+
+static void ResetSeries()
+{
+    g_byAddress.clear();
+    g_byPosition.clear();
+    g_firstUnused = 0;
+    g_firstGone = HEAT_HISTORY_MAX_BUILDINGS;
+    memset(g_series, 0, sizeof(g_series));
+}
 static HeatRenderBuilding g_published[HEAT_HISTORY_MAX_BUILDINGS];
 static int g_publishedCount;
 static HeatHistoryHealth g_health;
@@ -118,6 +133,15 @@ static volatile LONG64 g_renderFaults;
 static int g_incompleteOrdinal = -1;
 struct IncompleteBuilding { void* building; int ordinal; };
 static IncompleteBuilding g_incompleteBuilding[HEAT_HISTORY_MAX_BUILDINGS];
+static StatsHistoryIndex<HEAT_HISTORY_MAX_BUILDINGS> g_incompleteIndex;
+static int g_nextIncomplete, g_lastIncompleteOrdinal;
+
+static void ResetIncomplete()
+{
+    memset(g_incompleteBuilding, 0, sizeof(g_incompleteBuilding));
+    g_incompleteIndex.clear();
+    g_nextIncomplete = 0;
+}
 
 #define HEAT_PERSISTENCE_RING_CAPACITY 256
 #define HEAT_IDENTITY_EVENT_CAPACITY 128
@@ -376,7 +400,7 @@ static bool ExactAnchor(const Series* series, int serial, int qx, int qz,
 
 static bool ReadRecipes(unsigned char* typeDesc, unsigned offset, RecipeSet* out)
 {
-    memset(out, 0, sizeof(*out));
+    out->count = 0;
     if (!StatsSampleRange(typeDesc + offset, sizeof(void*) * 2)) return false;
     unsigned char* begin = *(unsigned char**)(typeDesc + offset);
     unsigned char* end = *(unsigned char**)(typeDesc + offset + sizeof(void*));
@@ -401,7 +425,7 @@ static bool ReadRecipes(unsigned char* typeDesc, unsigned offset, RecipeSet* out
     return true;
 }
 
-static bool ReadFuelStock(unsigned char* building, unsigned char* fuel,
+static __declspec(noinline) bool ReadFuelStock(unsigned char* building, unsigned char* fuel,
                           double* quantity, double* capacity)
 {
     *quantity = *capacity = 0.0;
@@ -683,11 +707,13 @@ static Series* FindOrClaim(void* building, int serial, int qx, int qz,
                            unsigned long long signature)
 {
     Series* series = NULL;
-    for (int i = 0; i < HEAT_HISTORY_MAX_BUILDINGS && !series; ++i)
+    for (int i = g_byPosition.findPosition(qx, qz);
+         i >= 0 && !series; i = g_byPosition.next(i))
         if (g_series[i].used && g_series[i].loadState == g_context.loadState &&
             ExactAnchor(&g_series[i], serial, qx, qz, signature)) series = &g_series[i];
     if (series && !series->gone && (!series->building || series->building == building))
     {
+        if (!series->building) g_byAddress.put(building, (int)(series - g_series));
         series->building = building;
         return series;
     }
@@ -702,10 +728,15 @@ static Series* FindOrClaim(void* building, int serial, int qx, int qz,
     }
     else
     {
-        for (int i = 0; i < HEAT_HISTORY_MAX_BUILDINGS && !series; ++i)
-            if (!g_series[i].used) series = &g_series[i];
-        for (int i = 0; i < HEAT_HISTORY_MAX_BUILDINGS && !series; ++i)
+        // Slots stay used until reset. Retirement can move the first
+        // reclaimable slot back; filling one moves it forward on demand.
+        while (g_firstUnused < HEAT_HISTORY_MAX_BUILDINGS && g_series[g_firstUnused].used) ++g_firstUnused;
+        if (g_firstUnused < HEAT_HISTORY_MAX_BUILDINGS) series = &g_series[g_firstUnused];
+        for (int i = g_firstGone; i < HEAT_HISTORY_MAX_BUILDINGS && !series; ++i)
+        {
             if (g_series[i].gone) series = &g_series[i];
+            if (!series) ++g_firstGone;
+        }
         if (!series || g_nextLogicalId > HISTORY_PERSISTENCE_MAX_LOGICAL_ID)
         {
             ++g_health.overflows;
@@ -714,6 +745,14 @@ static Series* FindOrClaim(void* building, int serial, int qx, int qz,
         if (series->used) replacedLogicalId = series->logicalId;
         ++g_nextLogicalId;
     }
+    int slot = (int)(series - g_series);
+    if (series->used)
+    {
+        g_byAddress.erase(series->building, slot);
+        g_byPosition.erasePosition(series->qx, series->qz, slot);
+    }
+    g_byAddress.put(building, slot);
+    g_byPosition.putPosition(qx, qz, slot);
     memset(series, 0, sizeof(*series));
     series->used = 1;
     series->building = building;
@@ -760,9 +799,8 @@ static Bucket* OpenBucket(Series* series)
     if (IsPreviousCalendarDay(previous, ordinal)) day->partial = 0;
     if (g_incompleteOrdinal == ordinal)
     { day->flowInvalid = 1; day->partial = 1; }
-    for (int i = 0; i < HEAT_HISTORY_MAX_BUILDINGS; ++i)
-        if (g_incompleteBuilding[i].building == series->building &&
-            g_incompleteBuilding[i].ordinal == ordinal)
+    for (int i = g_incompleteIndex.find(series->building); i >= 0; i = g_incompleteIndex.next(i))
+        if (g_incompleteBuilding[i].ordinal == ordinal)
         { day->flowInvalid = 1; day->partial = 1; break; }
     return day;
 }
@@ -804,35 +842,45 @@ static void MarkBuildingIncomplete(void* building)
 {
     if (!building || g_context.year < 0 || g_context.day < 0) return;
     int ordinal = g_context.year * 365 + g_context.day;
-    for (int i = 0; i < HEAT_HISTORY_MAX_BUILDINGS; ++i)
-        if (g_series[i].used && g_series[i].building == building)
-        {
-            g_series[i].missed = 0; // it cannot be read, but it is still there
-            Bucket* day = OpenBucket(&g_series[i]);
-            day->flowInvalid = 1;
-            day->partial = 1;
-            return;
-        }
-    for (int i = 0; i < HEAT_HISTORY_MAX_BUILDINGS; ++i)
-        if (!g_incompleteBuilding[i].building ||
-            g_incompleteBuilding[i].ordinal != ordinal)
-        {
-            g_incompleteBuilding[i].building = building;
-            g_incompleteBuilding[i].ordinal = ordinal;
-            return;
-        }
-    ++g_health.overflows;
+    int known = g_byAddress.find(building);
+    if (known >= 0)
+    {
+        g_series[known].missed = 0; // it cannot be read, but it is still there
+        Bucket* day = OpenBucket(&g_series[known]);
+        day->flowInvalid = 1;
+        day->partial = 1;
+        return;
+    }
+    // Like the old first-free rule, spend one slot per missed observation,
+    // even for a duplicate. Revisit older markers on calendar rollback.
+    if (g_lastIncompleteOrdinal != ordinal)
+    {
+        g_lastIncompleteOrdinal = ordinal;
+        g_nextIncomplete = 0;
+    }
+    while (g_nextIncomplete < HEAT_HISTORY_MAX_BUILDINGS &&
+           g_incompleteBuilding[g_nextIncomplete].building &&
+           g_incompleteBuilding[g_nextIncomplete].ordinal == ordinal) ++g_nextIncomplete;
+    if (g_nextIncomplete >= HEAT_HISTORY_MAX_BUILDINGS) { ++g_health.overflows; return; }
+    int slot = g_nextIncomplete++;
+    g_incompleteIndex.erase(g_incompleteBuilding[slot].building, slot);
+    g_incompleteBuilding[slot] = { building, ordinal };
+    g_incompleteIndex.put(building, slot);
 }
 
 static void Publish()
 {
+    g_publishedIndex.clear();
     g_publishedCount = 0;
     for (int i = 0; i < HEAT_HISTORY_MAX_BUILDINGS; ++i)
     {
         Series* series = &g_series[i];
         if (!series->used || !series->seen) continue;
+        if (g_publishedIndex.find(series->building) < 0)
+            g_publishedIndex.put(series->building, g_publishedCount);
         HeatRenderBuilding* out = &g_published[g_publishedCount++];
-        memset(out, 0, sizeof(*out));
+        // Every header field is assigned below. Only the occupied daily tail
+        // and span prefix are visible; do not clear 20 KiB per plant first.
         out->building = series->building;
         out->loadState = series->loadState;
         out->logicalId = series->logicalId;
@@ -840,7 +888,7 @@ static void Publish()
         sprintf_s(out->displayId, sizeof(out->displayId), "H%04d", series->logicalId);
         strcpy_s(out->definition, sizeof(out->definition), series->definition);
         strcpy_s(out->fuel, sizeof(out->fuel), series->fuel);
-        StoredDay visible[HEAT_HISTORY_RENDER_DAYS + 1] = {};
+        StoredDay visible[HEAT_HISTORY_RENDER_DAYS + 1];
         int visibleCount = series->dayCount;
         memcpy(visible, series->days, sizeof(visible[0]) * (size_t)visibleCount);
         if (series->bucketOpen)
@@ -869,7 +917,8 @@ static void Publish()
         out->dayCount = visibleCount - first;
         for (int d = first; d < visibleCount; ++d)
             out->days[d - first] = visible[d].render;
-        out->span = series->span;
+        memcpy(&out->span, &series->span, offsetof(HeatSpanRing, buckets) +
+               sizeof(HeatSpanBucket) * (size_t)series->span.count);
         ConnectedStock::RecordBurn(*out, [](const HeatRenderDay& day) {
             return day.fuelConsumedValid ? day.fuelConsumed : -1.0;
         });
@@ -899,6 +948,7 @@ static void PublishContextRequest(const char* folder, long long loadState, int y
 
 static void AdoptIdentitySeed(void)
 {
+    if (g_adoptedIdentityRequest == g_nextContextRequest) return;
     IdentitySeed seed;
     for (int attempt = 0; attempt < 4; ++attempt)
     {
@@ -933,6 +983,7 @@ static void AdoptIdentitySeed(void)
             destination->qx = source->quantizedX;
             destination->qz = source->quantizedZ;
             destination->signature = source->signature;
+            g_byPosition.putPosition(destination->qx, destination->qz, (int)(destination - g_series));
             destination->productionDigest = production;
             destination->consumptionDigest = consumption;
             destination->identityQueued = 1;
@@ -1366,9 +1417,9 @@ bool HeatHistoryInit(const TsmHost* host, const HeatHistoryConfig* config)
         config->recipeCountCap > HEAT_HISTORY_RESOURCE_CAP) return false;
     g_host = host;
     g_config = *config;
-    memset(g_series, 0, sizeof(g_series));
+    ResetSeries();
     memset(g_published, 0, sizeof(g_published));
-    memset(g_incompleteBuilding, 0, sizeof(g_incompleteBuilding));
+    ResetIncomplete();
     memset(&g_health, 0, sizeof(g_health));
     memset(g_persistenceRing, 0, sizeof(g_persistenceRing));
     memset(g_identityEvents, 0, sizeof(g_identityEvents));
@@ -1379,6 +1430,7 @@ bool HeatHistoryInit(const TsmHost* host, const HeatHistoryConfig* config)
     g_reporter.archive.file = INVALID_HANDLE_VALUE;
     g_health.enabled = config->enabled;
     g_healthSnapshot = g_health;
+    g_publishedIndex.clear();
     g_open = g_hookInstalled = g_canary = g_publishedCount = 0;
     g_canaryName[0] = 0;
     g_nextLogicalId = 1;
@@ -1423,9 +1475,10 @@ void HeatHistoryBeginDispatch(const HeatDispatchContext* context)
     {
         for (int i = 0; i < HEAT_HISTORY_MAX_BUILDINGS; ++i)
             if (g_series[i].used) CloseBucket(&g_series[i], 1);
-        memset(g_series, 0, sizeof(g_series));
+        ResetSeries();
         memset(g_published, 0, sizeof(g_published));
-        memset(g_incompleteBuilding, 0, sizeof(g_incompleteBuilding));
+        ResetIncomplete();
+        g_publishedIndex.clear();
         g_publishedCount = 0;
         g_nextLogicalId = 1;
         g_incompleteOrdinal = -1;
@@ -1527,7 +1580,7 @@ static bool MissingCauseIsMeasuredZero(int cause, unsigned long long callsite2On
     return cause == HEAT_MISSING_NO_RECORD && IdleZeroPermitted(callsite2OnlySeen);
 }
 
-static void SampleHeatBuilding(void* buildingPointer, void* guardedTypeDescriptor,
+static __declspec(noinline) void SampleHeatBuilding(void* buildingPointer, void* guardedTypeDescriptor,
                                 int primaryType, const HeatAcceptedSample* accepted)
 {
     if (!g_open || g_canary) return;
@@ -1698,7 +1751,7 @@ static void SampleHeatBuilding(void* buildingPointer, void* guardedTypeDescripto
     ++g_health.integrated;
 }
 
-void HeatHistoryObserveBuilding(void* buildingPointer, void* guardedTypeDescriptor,
+__declspec(noinline) void HeatHistoryObserveBuilding(void* buildingPointer, void* guardedTypeDescriptor,
                                 int primaryType, const HeatAcceptedSample* accepted)
 {
     __try { SampleHeatBuilding(buildingPointer, guardedTypeDescriptor, primaryType, accepted); }
@@ -1709,16 +1762,21 @@ void HeatHistoryObserveBuilding(void* buildingPointer, void* guardedTypeDescript
     }
 }
 
+static void RetireSeries(int slot)
+{
+    Series* series = &g_series[slot];
+    CloseBucket(series, 1);
+    if (slot < g_firstGone) g_firstGone = slot;
+    g_byAddress.erase(series->building, slot);
+    series->building = NULL;
+    series->gone = 1;
+}
+
 void HeatHistoryObserveBuildingTypeChange(void* building, int primaryType)
 {
     if (!g_open || primaryType == (int)g_config.heatPlantType) return;
-    for (int i = 0; i < HEAT_HISTORY_MAX_BUILDINGS; ++i)
-        if (g_series[i].used && g_series[i].building == building)
-        {
-            CloseBucket(&g_series[i], 1);
-            g_series[i].building = NULL;
-            g_series[i].gone = 1;
-        }
+    for (int i = g_byAddress.find(building); i >= 0; i = g_byAddress.find(building))
+        RetireSeries(i);
 }
 
 void HeatHistoryEndDispatch(void)
@@ -1731,11 +1789,7 @@ void HeatHistoryEndDispatch(void)
         for (int i = 0; i < HEAT_HISTORY_MAX_BUILDINGS; ++i)
             if (g_series[i].used && !g_series[i].gone && !g_series[i].seen &&
                 ++g_series[i].missed >= 30)
-            {
-                CloseBucket(&g_series[i], 1);
-                g_series[i].building = NULL;
-                g_series[i].gone = 1;
-            }
+                RetireSeries(i);
         Publish();
     }
     InterlockedIncrement(&g_sequence);
@@ -1775,14 +1829,11 @@ bool HeatHistoryCopyBuildingForPointer(void* building, HeatRenderBuilding* out)
     {
         LONG before = InterlockedCompareExchange(&g_sequence, 0, 0);
         if (before & 1) { YieldProcessor(); continue; }
-        for (int i = 0; i < g_publishedCount; ++i)
-            if (g_published[i].building == building)
-            {
-                *out = g_published[i];
-                LONG after = InterlockedCompareExchange(&g_sequence, 0, 0);
-                if (before == after && !(after & 1)) return true;
-                break;
-            }
+        int i = g_publishedIndex.find(building);
+        bool found = i >= 0 && i < g_publishedCount && g_published[i].building == building;
+        if (found) *out = g_published[i];
+        MemoryBarrier();
+        if (before == InterlockedCompareExchange(&g_sequence, 0, 0)) return found;
     }
     return false;
 }

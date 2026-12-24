@@ -73,7 +73,7 @@ struct DoJobTicketSnapshot // 20 KB: static storage, not the stack
     char officeName[LANE_DEFINITION_CAPACITY];
     long long todayOrdinal;
     int ticketCount;
-    DoJobTicket tickets[JOB_TICKETS_PER_OFFICE]; // in no order
+    DoJobTicket tickets[JOB_TICKETS_PER_OFFICE]; // only ticketCount entries, in no order
 };
 
 // An office and all of its tickets together.

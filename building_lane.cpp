@@ -5,6 +5,7 @@
 // reporter thread owns the disk, the render thread copies what is published. The first two
 // meet in two single-producer rings, a request and a seed; the third in a sequence count.
 #include "building_lane.h"
+#include "stats_history_index.h"
 #include "history_binning.h"
 #include "stats_render.h"
 #include "tsm_abi.h"
@@ -29,7 +30,6 @@ namespace
 #define LANE_ANNEX_RING 1024
 // One normal batch per pump. The other lanes get their turn in between.
 #define LANE_ROWS_PER_PUMP 64
-#define LANE_INDEX_CELLS (LANE_MAX_BUILDINGS * 4)
 
 struct Sum { double quantity; double capacity; double weight; unsigned intervals; };
 struct Bucket
@@ -50,6 +50,7 @@ struct Series
     int seen;
     int missed;
     int changed; // since it was last published
+    bool annexChanged;
     int published; // reset with the slot, even when its storage is reused
     int closedSincePublish;
     void* building;
@@ -82,6 +83,7 @@ struct Published
     char definition[LANE_DEFINITION_CAPACITY];
     LaneHistory* history; // kept for the process once taken, so no reader can see it freed
     void* annex;          // so is this
+    size_t annexBytes;
 };
 
 struct ClosedRow
@@ -152,6 +154,7 @@ struct Reporter
     int identityCount;
     int nextLogicalId;
     HistoryPersistenceIdentity identities[LANE_MAX_BUILDINGS];
+    StatsIndex<LANE_MAX_BUILDINGS> archiveIndex; // logical ID -> sidecar slot while seeding
     HistoryPersistenceArchiveReader archive;
     int archiveLoading;
     int sidecarDirty; // the table on disk is older than `identities`
@@ -368,7 +371,10 @@ struct BuildingLane
     LaneDispatchContext context;
     volatile LONG open; // written here, read by the health line of another thread
     Series series[LANE_MAX_BUILDINGS];
-    short index[LANE_INDEX_CELLS]; // open-addressed by building; the slot plus one
+    StatsTrackedIndex<LANE_MAX_BUILDINGS> index;
+    StatsHistoryIndex<LANE_MAX_BUILDINGS> identities;
+    int extent, firstUnused, firstGone;
+    bool dirty;
     int nextLogicalId;
     long long activeLoadState;
     char activeFolder[LANE_FOLDER_CAPACITY];
@@ -386,6 +392,7 @@ struct BuildingLane
     volatile LONG64 settledLoad; // whose snapshots may be shown; 0 while no context is settled
     volatile LONG publishSequence;
     Published published[LANE_MAX_BUILDINGS];
+    StatsIndex<LANE_MAX_BUILDINGS> publishedIndex; // same sequence as published[]
 
     // Between the simulation and the reporter thread.
     ClosedRow rows[LANE_ROW_RING];
@@ -405,8 +412,7 @@ struct BuildingLane
 
 static_assert((LANE_ROW_RING & (LANE_ROW_RING - 1)) == 0 &&
               (LANE_EVENT_RING & (LANE_EVENT_RING - 1)) == 0 &&
-              (LANE_ANNEX_RING & (LANE_ANNEX_RING - 1)) == 0 &&
-              (LANE_INDEX_CELLS & (LANE_INDEX_CELLS - 1)) == 0, "lane rings must be powers of two");
+              (LANE_ANNEX_RING & (LANE_ANNEX_RING - 1)) == 0, "lane rings must be powers of two");
 
 namespace
 {
@@ -439,32 +445,17 @@ HistoryPersistenceLane Files(const BuildingLane* lane)
 
 // --- Slots ----------------------------------------------------------------------------------
 
-unsigned IndexCell(const void* building)
-{
-    return ((unsigned)(((ULONG_PTR)building >> 4) * 2654435761u) >> 12) & (LANE_INDEX_CELLS - 1);
-}
-
-// Slots change hands a few times a session; every building of the republic is looked up on
-// every tick.
-void RebuildIndex(BuildingLane* lane)
-{
-    memset(lane->index, 0, sizeof(lane->index));
-    for (int i = 0; i < lane->spec->capacity; ++i)
-    {
-        if (!lane->series[i].used || !lane->series[i].building) continue;
-        unsigned cell = IndexCell(lane->series[i].building);
-        while (lane->index[cell]) cell = (cell + 1) & (LANE_INDEX_CELLS - 1);
-        lane->index[cell] = (short)(i + 1);
-    }
-}
-
 Series* FindByAddress(BuildingLane* lane, const void* building)
 {
-    for (unsigned cell = IndexCell(building); lane->index[cell];
-         cell = (cell + 1) & (LANE_INDEX_CELLS - 1))
-        if (lane->series[lane->index[cell] - 1].building == building)
-            return &lane->series[lane->index[cell] - 1];
-    return NULL;
+    int i = lane->index.find(building);
+    return i >= 0 ? &lane->series[i] : NULL;
+}
+
+void IndexIdentity(BuildingLane* lane, Series* s)
+{
+    const int slot = (int)(s - lane->series);
+    lane->identities.putPosition(s->qx, s->qz, slot);
+    if (lane->extent <= slot) lane->extent = slot + 1;
 }
 
 void ClearSeries(BuildingLane* lane)
@@ -475,16 +466,23 @@ void ClearSeries(BuildingLane* lane)
         free(lane->series[i].annex);
     }
     memset(lane->series, 0, sizeof(lane->series));
-    RebuildIndex(lane);
+    lane->index.clear();
+    lane->identities.clear();
+    lane->extent = lane->firstUnused = 0;
+    lane->firstGone = lane->spec->capacity;
+    lane->dirty = true; // also hide the previous load's published addresses
+}
+
+size_t AnnexLimit(const LaneSpec* spec)
+{
+    return spec->annexBytes ? spec->annexLimit : spec->annexSize;
 }
 
 // Copies what changed. On nearly every tick that is nothing.
 void Publish(BuildingLane* lane)
 {
-    bool changed = false;
-    for (int i = 0; i < lane->spec->capacity && !changed; ++i)
-        changed = lane->series[i].changed || (!lane->series[i].used && lane->published[i].building);
-    if (!changed) return;
+    if (!lane->dirty) return;
+    lane->dirty = false;
     InterlockedIncrement(&lane->publishSequence);
     MemoryBarrier();
     int live = 0;
@@ -495,11 +493,28 @@ void Publish(BuildingLane* lane)
         if (series->used && series->building) ++live;
         if (series->used && !series->changed) continue;
         series->changed = 0;
-        out->building = NULL;
-        if (!series->used || !series->building) continue;
-        if (!out->history) out->history = (LaneHistory*)calloc(1, sizeof(LaneHistory));
-        if (!out->annex && lane->spec->annexSize) out->annex = calloc(1, lane->spec->annexSize);
-        if (!out->history || (lane->spec->annexSize && !out->annex)) { series->changed = 1; continue; } // tried again on the next tick
+        if (!series->published || !series->building)
+        {
+            // A former address may have been published at a lower slot this very pass.
+            if (out->building && lane->publishedIndex.find(out->building) == i)
+                lane->publishedIndex.erase(out->building);
+            out->building = NULL;
+            if (!series->used || !series->building) continue;
+            if (!out->history) out->history = (LaneHistory*)calloc(1, sizeof(LaneHistory));
+            if (!out->annex && lane->spec->annexSize) out->annex = calloc(1, AnnexLimit(lane->spec));
+            if (!out->history || (lane->spec->annexSize && !out->annex))
+            {
+                series->changed = lane->dirty = true; // try again on the next tick
+                continue;
+            }
+            out->loadState = series->loadState;
+            out->logicalId = series->logicalId;
+            out->generation = series->generation;
+            out->type = series->type;
+            memcpy(out->definition, series->definition, sizeof(out->definition));
+            out->building = series->building;
+            lane->publishedIndex.put(out->building, i);
+        }
         // Only CloseBucket adds to a bound history. Replay that one addition (including
         // any widening of the bins), not the entire 64-day + 96-bin history. An annex
         // alone can change on every tick without changing the history at all.
@@ -508,15 +523,15 @@ void Publish(BuildingLane* lane)
             *out->history = *history;
         else if (series->closedSincePublish == 1 && history->dayCount)
             LaneAddDay(out->history, &history->days[history->dayCount - 1]);
+        if (out->annex && (!series->published || series->annexChanged))
+        {
+            const LaneSpec* spec = lane->spec;
+            out->annexBytes = spec->annexBytes ? spec->annexBytes(series->annex) : spec->annexSize;
+            if (out->annexBytes <= AnnexLimit(spec)) memcpy(out->annex, series->annex, out->annexBytes);
+            series->annexChanged = false;
+        }
         series->published = 1;
         series->closedSincePublish = 0;
-        if (out->annex) memcpy(out->annex, series->annex, lane->spec->annexSize);
-        out->loadState = series->loadState;
-        out->logicalId = series->logicalId;
-        out->generation = series->generation;
-        out->type = series->type;
-        memcpy(out->definition, series->definition, sizeof(out->definition));
-        out->building = series->building;
     }
     MemoryBarrier();
     InterlockedIncrement(&lane->publishSequence);
@@ -562,14 +577,14 @@ void CloseBucket(BuildingLane* lane, Series* series, bool gap)
     ++series->closedSincePublish;
     if (whole) PushRow(lane, series, &day);
     series->closedOrdinal = series->bucket.ordinal;
-    series->changed = 1;
+    series->changed = lane->dirty = true;
     memset(&series->bucket, 0, sizeof(series->bucket));
     series->bucketOpen = 0;
 }
 
 void CloseAll(BuildingLane* lane, bool gap)
 {
-    for (int i = 0; i < lane->spec->capacity; ++i)
+    for (int i = 0; i < lane->extent; ++i)
         if (lane->series[i].used) CloseBucket(lane, &lane->series[i], gap);
 }
 
@@ -591,7 +606,8 @@ Bucket* OpenBucket(BuildingLane* lane, Series* series)
 // the next day has a gap anyway, as after a date that was skipped, its first tick sees to that.)
 void ForgetLevels(BuildingLane* lane, bool ofTheUnseen)
 {
-    for (int i = 0; i < lane->spec->capacity; ++i)
+    if (lane->spec->levelAdded == lane->spec->levelTaken) return;
+    for (int i = 0; i < lane->extent; ++i)
         if (!ofTheUnseen || !lane->series[i].seen) lane->series[i].hasLevel = 0;
 }
 
@@ -600,7 +616,7 @@ void MarkDispatchIncomplete(BuildingLane* lane)
 {
     if (!lane->dateValid) return;
     lane->gapOrdinal = lane->dateOrdinal;
-    for (int i = 0; i < lane->spec->capacity; ++i)
+    for (int i = 0; i < lane->extent; ++i)
         if (lane->series[i].bucketOpen) lane->series[i].bucket.gap = 1;
 }
 
@@ -641,18 +657,22 @@ void NoteUnsettled(BuildingLane* lane, const LaneDispatchContext* context)
 void Retire(BuildingLane* lane, Series* series)
 {
     CloseBucket(lane, series, true);
+    lane->index.erase(series->building);
+    const int slot = (int)(series - lane->series);
+    if (lane->firstGone > slot) lane->firstGone = slot;
     series->building = NULL;
     series->gone = 1;
-    series->changed = 1;
-    RebuildIndex(lane);
+    series->changed = lane->dirty = true;
 }
 
 Series* FindByIdentity(BuildingLane* lane, const LaneSample* sample, unsigned long long signature)
 {
-    for (int i = 0; i < lane->spec->capacity; ++i)
-        if (lane->series[i].used && lane->series[i].qx == sample->qx &&
-            lane->series[i].qz == sample->qz && lane->series[i].signature == signature)
-            return &lane->series[i];
+    // Keep first-match order for different definitions on the same plot.
+    for (int i = lane->identities.findPosition(sample->qx, sample->qz); i >= 0; i = lane->identities.next(i))
+    {
+        Series& s = lane->series[i];
+        if (s.qx == sample->qx && s.qz == sample->qz && s.signature == signature) return &s;
+    }
     return NULL;
 }
 
@@ -661,8 +681,8 @@ bool BindSeeded(BuildingLane* lane, Series* series, void* building)
 {
     if (!series || series->gone || series->building) return false;
     series->building = building;
-    series->changed = 1;
-    RebuildIndex(lane);
+    series->changed = lane->dirty = true;
+    lane->index.put(building, (int)(series - lane->series));
     return true;
 }
 
@@ -690,10 +710,18 @@ Series* FindOrClaim(BuildingLane* lane, void* building, const LaneSample* sample
     }
     else
     {
-        for (int i = 0; i < lane->spec->capacity && !series; ++i)
-            if (!lane->series[i].used) series = &lane->series[i];
-        for (int i = 0; i < lane->spec->capacity && !series; ++i)
-            if (lane->series[i].gone) series = &lane->series[i];
+        // Unused slots never become unused again before a reset. Retire moves
+        // the gone cursor back. At capacity a miss no longer rescans both lists.
+        int& unused = lane->firstUnused;
+        int& gone = lane->firstGone;
+        const int limit = lane->spec->capacity;
+        while (unused < limit && lane->series[unused].used) ++unused;
+        if (unused < limit) series = &lane->series[unused];
+        else
+        {
+            while (gone < limit && !lane->series[gone].gone) ++gone;
+            if (gone < limit) series = &lane->series[gone];
+        }
     }
     LaneHistory* history = series ? series->history : NULL;
     if (series && !history && logicalId <= HISTORY_PERSISTENCE_MAX_LOGICAL_ID)
@@ -719,10 +747,12 @@ Series* FindOrClaim(BuildingLane* lane, void* building, const LaneSample* sample
         if (series->used) replacedLogicalId = series->logicalId;
         ++lane->nextLogicalId;
     }
+    if (series->used) lane->identities.erasePosition(series->qx, series->qz, (int)(series - lane->series));
+    if (series->building) lane->index.erase(series->building);
     memset(series, 0, sizeof(*series));
     memset(history, 0, sizeof(*history));
     if (annex) memset(annex, 0, lane->spec->annexSize);
-    series->used = series->changed = 1;
+    series->used = series->changed = lane->dirty = true;
     series->history = history;
     series->annex = annex;
     series->building = building;
@@ -736,7 +766,8 @@ Series* FindOrClaim(BuildingLane* lane, void* building, const LaneSample* sample
     series->signature = signature;
     series->closedOrdinal = -2;
     memcpy(series->definition, sample->definition, sizeof(series->definition));
-    RebuildIndex(lane);
+    IndexIdentity(lane, series);
+    lane->index.put(building, (int)(series - lane->series));
     return series;
 }
 
@@ -827,6 +858,7 @@ void AdoptSeed(BuildingLane* lane)
         series->qx = source->quantizedX;
         series->qz = source->quantizedZ;
         series->signature = source->signature;
+        IndexIdentity(lane, series);
         series->closedOrdinal = -2;
     }
     lane->nextLogicalId = seed->nextLogicalId;
@@ -936,10 +968,11 @@ bool AddArchiveRow(BuildingLane* lane, const HistoryPersistenceRow* row, int sou
     if (!event && !ReadRow(lane->spec, row, &day)) return false;
     if (!HistoryPersistenceProjectRow(&reporter->projection, sourceRank, row->year, row->day) ||
         !reporter->archive.replaying) return true;
-    for (int i = 0; i < reporter->identityCount; ++i)
+    const int i = reporter->archiveIndex.findKey(row->logicalId);
+    if (i >= 0)
     {
         const HistoryPersistenceIdentity* identity = &reporter->identities[i];
-        if (identity->logicalId != row->logicalId || identity->generation != row->generation) continue;
+        if (identity->logicalId != row->logicalId || identity->generation != row->generation) return true;
         if (event)
         {
             void** annex = &lane->seed.annexes[i];
@@ -988,10 +1021,15 @@ void PumpArchiveSeed(BuildingLane* lane)
         bool parsed = result > 0 && HistoryPersistenceParseSchema1Row(
             &files, reporter->archive.line, reporter->archive.lineLength, &reporter->row);
         if (result < 0) HistoryPersistenceCloseArchive(&reporter->archive);
-        if (parsed && survey &&
-            HistoryPersistenceNoteArchivedRow(reporter->identities, reporter->identityCount,
-                                              &reporter->nextLogicalId, &reporter->row))
-            reporter->sidecarDirty = 1;
+        if (parsed && survey)
+        {
+            // An unknown ID still raises nextLogicalId. A known one can only
+            // change the generation of its own entry, never its slot or key.
+            int i = reporter->archiveIndex.findKey(reporter->row.logicalId);
+            if (HistoryPersistenceNoteArchivedRow(i < 0 ? NULL : &reporter->identities[i], i < 0 ? 0 : 1,
+                                                  &reporter->nextLogicalId, &reporter->row))
+                reporter->sidecarDirty = 1;
+        }
         if ((!parsed || !AddArchiveRow(lane, &reporter->row, reporter->archive.currentFileRank)) &&
             survey) ArchiveFailed(lane, &lane->ioErrors);
     }
@@ -1064,6 +1102,10 @@ void AdoptContext(BuildingLane* lane)
         RetryContext(lane, &request);
         return;
     }
+    // No new identities can be issued before this seed is ready. AdoptContext
+    // zeroes this index with the reporter and drains all earlier events first.
+    for (int i = 0; i < reporter->identityCount; ++i)
+        reporter->archiveIndex.putKey(reporter->identities[i].logicalId, i);
     reporter->archiveLoading = 1;
 }
 } // namespace
@@ -1072,7 +1114,8 @@ BuildingLane* LaneCreate(const TsmHost* host, const LaneSpec* spec)
 {
     if (!host || !host->readablePtr || !host->baseDir || !spec || spec->capacity < 1 ||
         spec->capacity > LANE_MAX_BUILDINGS || spec->metricCount < 1 ||
-        spec->metricCount > LANE_MAX_METRICS || !spec->annexSize != !spec->annexRow) return NULL;
+        spec->metricCount > LANE_MAX_METRICS || !spec->annexSize != !spec->annexRow ||
+        !spec->annexBytes != !spec->annexLimit || spec->annexLimit > spec->annexSize) return NULL;
     BuildingLane* lane = (BuildingLane*)calloc(1, sizeof(BuildingLane));
     if (!lane) return NULL;
     if (spec->annexSize && !(lane->closed = (ClosedEvent*)calloc(LANE_ANNEX_RING, sizeof(ClosedEvent))))
@@ -1123,7 +1166,7 @@ void LaneBeginDispatch(BuildingLane* lane, const LaneDispatchContext* context)
     AdoptSeed(lane);
     if (!lane->ready || !PrepareDate(lane, context->year, context->day)) return;
     lane->unidentified = 0;
-    for (int i = 0; i < lane->spec->capacity; ++i) lane->series[i].seen = 0;
+    for (int i = 0; i < lane->extent; ++i) lane->series[i].seen = 0;
     InterlockedExchange(&lane->open, 1);
 }
 
@@ -1204,7 +1247,7 @@ void LaneEndDispatch(BuildingLane* lane)
     // Not a number, or negative: time passed and how much is not known. Zero is a pause.
     if (!_finite(weight) || weight < 0.0) MarkDispatchIncomplete(lane);
     else
-        for (int i = 0; i < lane->spec->capacity; ++i)
+        for (int i = 0; i < lane->extent; ++i)
         {
             Series* series = &lane->series[i];
             if (!series->used || series->gone || series->seen) continue;
@@ -1235,7 +1278,7 @@ void* LaneAnnex(BuildingLane* lane, void* building)
 void LaneAnnexChanged(BuildingLane* lane, void* building)
 {
     Series* series = LaneOpen(lane) ? FindByAddress(lane, building) : NULL;
-    if (series) series->changed = 1;
+    if (series) series->changed = series->annexChanged = lane->dirty = true;
 }
 
 bool LanePushEvent(BuildingLane* lane, void* building, const LaneEvent* event)
@@ -1284,6 +1327,15 @@ bool LaneAssociateSave(const TsmHost* host, const LaneSpec* spec, BuildingLane* 
     return true;
 }
 
+const LaneHistory* LanePublishedHistory(const BuildingLane* lane, const void* building, long long load)
+{
+    if (!lane || !load || lane->settledLoad != load) return NULL;
+    const int slot = lane->publishedIndex.find(building);
+    if (slot < 0) return NULL;
+    const Published& source = lane->published[slot];
+    return source.building == building && source.loadState == load ? source.history : NULL;
+}
+
 bool LaneCopyBuilding(BuildingLane* lane, void* building, LaneRenderBuilding* out)
 {
     if (!lane || !building || !out) return false;
@@ -1293,8 +1345,10 @@ bool LaneCopyBuilding(BuildingLane* lane, void* building, LaneRenderBuilding* ou
         if (before & 1) { YieldProcessor(); continue; }
         const LONG64 settled = InterlockedCompareExchange64(&lane->settledLoad, 0, 0);
         bool found = false;
-        for (int i = 0; i < lane->spec->capacity && !found; ++i)
+        do
         {
+            const int i = lane->publishedIndex.find(building);
+            if (i < 0 || i >= lane->spec->capacity) break;
             const Published* source = &lane->published[i];
             if (source->building != building || !source->history || source->loadState != settled) continue;
             found = true;
@@ -1307,7 +1361,7 @@ bool LaneCopyBuilding(BuildingLane* lane, void* building, LaneRenderBuilding* ou
             out->history = *source->history;
             _snprintf_s(out->displayId, sizeof(out->displayId), _TRUNCATE, "%s%04d",
                         lane->spec->idPrefix, out->logicalId);
-        }
+        } while (false);
         MemoryBarrier();
         if (before == InterlockedCompareExchange(&lane->publishSequence, 0, 0)) return found;
     }
@@ -1316,25 +1370,30 @@ bool LaneCopyBuilding(BuildingLane* lane, void* building, LaneRenderBuilding* ou
 
 bool LaneCopyAnnex(BuildingLane* lane, void* building, LaneAnnexOwner* owner, void* out, size_t size)
 {
-    if (!lane || !building || !out || size != lane->spec->annexSize) return false;
+    if (!lane || !building || !owner || !out || size != AnnexLimit(lane->spec)) return false;
     for (int attempt = 0; attempt < 1000; ++attempt)
     {
         LONG before = InterlockedCompareExchange(&lane->publishSequence, 0, 0);
         if (before & 1) { YieldProcessor(); continue; }
         const LONG64 settled = InterlockedCompareExchange64(&lane->settledLoad, 0, 0);
         bool found = false;
-        for (int i = 0; i < lane->spec->capacity && !found; ++i)
+        do
         {
+            const int i = lane->publishedIndex.find(building);
+            if (i < 0 || i >= lane->spec->capacity) break;
             const Published* source = &lane->published[i];
             if (source->building != building || !source->annex || source->loadState != settled) continue;
+            const size_t bytes = source->annexBytes;
+            if (bytes > size) break; // bound even a torn snapshot before the copy
             found = true;
+            owner->bytes = bytes;
             owner->loadState = source->loadState;
             owner->logicalId = source->logicalId;
             owner->generation = source->generation;
             owner->type = source->type;
             memcpy(owner->definition, source->definition, sizeof(owner->definition));
-            memcpy(out, source->annex, size);
-        }
+            memcpy(out, source->annex, bytes);
+        } while (false);
         MemoryBarrier();
         if (before == InterlockedCompareExchange(&lane->publishSequence, 0, 0)) return found;
     }

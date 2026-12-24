@@ -39,11 +39,11 @@ namespace
 
 // --- memory that can really be unreadable ----------------------------------------------------
 
-bool g_trustEverything; // a loader whose check says yes to a page that then faults
+int g_hostQueries;
 int Readable3(const void* pointer, size_t size)
 {
+    ++g_hostQueries;
     if (!pointer) return 0;
-    if (g_trustEverything) return 1;
     const char* at = (const char*)pointer;
     const char* end = at + size;
     while (at < end)
@@ -2682,58 +2682,50 @@ void Unsettled()
     Check("a_context_that_comes_back_has_lost_nothing", back && on && View(shop) && !g_view.history.dayCount);
 }
 
-bool PowerDrawEscapes(void* window)
-{
-    __try { DrawPowerHistory(&g_gameObject, (unsigned char*)window); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return true; }
-    return false;
-}
-
-// Last, because it stands the hook down.
+// Last: a lost subject is transient, a fault while printing is permanent for
+// just that family. EndDraw must still run in both cases.
 void HookFaults()
 {
-    // The window of a power plant, or the building it names, goes away while it is looked at.
-    static Street street;
-    street.Build("Faults");
     void* gone = VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
-    bool caught = true;
-    for (int i = 0; i < 2; ++i)
-    {
-        InterlockedExchange(&g_familyRenderEnabled[PANEL_FAMILY_POWER], 1);
-        ShowHouse(&street.shops[0]);
-        At<void*>(g_window, W_BUILDING) = gone;
-        void* window = i ? gone : (void*)g_window;
-        LaneHealth before, after;
-        LaneGetHealth(PanelFamilyLane(PANEL_FAMILY_POWER), &before);
-        g_trustEverything = true;
-        g_filtered = 0;
-        const bool escaped = PowerDrawEscapes(window);
-        const int filtered = g_filtered;
-        const bool again = PowerDrawEscapes(window); // it has stood down, and does not even look
-        g_trustEverything = false;
-        LaneGetHealth(PanelFamilyLane(PANEL_FAMILY_POWER), &after);
-        printf("  power: escaped=%d filtered=%d\n", escaped, filtered);
-        caught = caught && !escaped && !again && filtered == 1 && g_filtered == 1 && Silent() &&
-                 after.renderFaults == before.renderFaults + 1 &&
-                 InterlockedCompareExchange(&g_familyRenderEnabled[PANEL_FAMILY_POWER], 0, 0) == -1;
-    }
-    ShowHouse(&street.shops[0]);
-    Check("a_power_window_that_faults_costs_only_its_family", caught && EndWindow() && Drew());
-
+    if (!gone) { Check("hook_fault_page", false); return; }
+    g_subjectTraceDone = 1;
     static Type type;
     static House house;
-    InitType(&type, "shop", PF_SHOP, 1, 0);
-    Place(&house, &type, 1.0f);
-    void* trap = VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
-    ShowHouse(&house);
-    At<void*>(g_window, W_BUILDING) = trap;
-    g_trustEverything = true;
-    g_filtered = 0;
-    const bool survived = EndWindow() && g_filtered == 1 && Silent();
-    g_trustEverything = false;
-    ShowHouse(&house);
-    Check("a_fault_stands_the_hook_down_and_the_game_goes_on", survived &&
-          StatsRenderUniversalHookState() == -1 && EndWindow() && Silent());
+    auto exercise = [&](int family, int kind, const wchar_t* title) {
+        InitType(&type, "test", kind, 1, 0);
+        Place(&house, &type, 1.0f);
+        auto draw = [&](void* window) {
+            if (family == PANEL_FAMILY_POWER) FactoryPanelHook(&g_gameObject, window, NULL);
+            return EndWindow(window);
+        };
+        LaneHealth before, after;
+        LaneGetHealth(PanelFamilyLane(family), &before);
+        g_hostQueries = g_filtered = 0;
+        for (int level = 0; level < 3; ++level)
+        {
+            ShowHouse(&house);
+            if (level == 1) At<void*>(g_window, W_BUILDING) = gone;
+            if (level == 2) At<void*>(&house, B_TYPEDESC) = gone;
+            const bool skipped = draw(level == 0 ? gone : g_window) && Silent();
+            At<void*>(&house, B_TYPEDESC) = &type;
+            ShowHouse(&house);
+            if (!skipped || !draw(g_window) || !Drew() || !Shown(title) || g_filtered || g_hostQueries)
+                return false;
+        }
+        ShowHouse(&house);
+        g_printLeftUnicode = FaultingPrint;
+        const bool ended = draw(g_window);
+        g_printLeftUnicode = FakePrint;
+        ShowHouse(&house);
+        const bool disabled = draw(g_window) && Silent();
+        LaneGetHealth(PanelFamilyLane(family), &after);
+        return ended && disabled && !g_hostQueries && g_filtered == 1 &&
+               after.renderFaults == before.renderFaults + 1 && g_familyRenderEnabled[family] == -1 &&
+               StatsRenderUniversalHookState() == 1;
+    };
+    Check("power_subject_and_draw_faults", exercise(PANEL_FAMILY_POWER, PF_POWER_PLANT, L"Power plant history"));
+    Check("universal_subject_and_draw_faults", exercise(PANEL_FAMILY_SERVICES, PF_SHOP, L"Shop history"));
+    VirtualFree(gone, 0, MEM_RELEASE);
 }
 
 // --- the panels --------------------------------------------------------------------------------

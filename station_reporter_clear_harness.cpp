@@ -61,15 +61,20 @@ int main(void)
 
     // Save A is live and visible: one building, load-state 1001.
     static StorageRenderBuilding building;
-    building.loadState = 1001;
+    g_render.buildings[0] = &building; // reuse this allocation just as a save switch does
+    static ClosedRow row;
+    row.loadState = 1001;
+    row.logicalId = 7;
+    row.generation = 1;
+    if (RenderBuilding(&row) != &building) return 2;
     building.dayCount = 1;
-    g_render.buildings[0] = &building;
-    g_render.buildingCount = 1;
 
     // The dashboard's small projection must use resource names (not lane order),
     // sum all waiting categories and distinguish missing measurements from zero.
     g_liveCount = 1;
     g_live[0].loadState = building.loadState;
+    g_live[0].logicalId = building.logicalId;
+    g_live[0].generation = building.generation;
     const char* names[] = { "tourists", "fill", "workers", "gave_up", "students", "served", "passengers" };
     building.resourceCount = 7;
     for (int i = 0; i < building.resourceCount; ++i)
@@ -96,7 +101,8 @@ int main(void)
 
     // The direct postcondition. buildingCount != 0 here means a panel drawn
     // now would render save A's stations under save B.
-    int cleared = g_render.buildingCount == 0;
+    int cleared = g_render.buildingCount == 0 &&
+        g_renderIndex.findKey(RenderKey(row.logicalId, row.generation)) < 0;
     int adopted = g_reporter.loadState == 1002;
     printf("REPORTER_CLEAR lane=station cleared=%d adopted=%d building_count=%d\n",
            cleared, adopted, g_render.buildingCount);

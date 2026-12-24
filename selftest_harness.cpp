@@ -257,7 +257,7 @@ static bool FactoryWasteSamples()
     StatsRenderFactoryRef factory;
     StatsRenderDailyFrame day;
     M1BuildFrame(&g_m1Buckets[0], 1, "coal", factory, day);
-    g_m1Buckets[0] = {};
+    M1ResetBuckets();
     if (!ok || day.wasteFullPercent != 50.0f ||
         StatsFactoryDayLimit(&factory, &day, NULL) != FACTORY_LIMIT_WASTE_FULL) return false;
     entries[1].amount = 7.0f;

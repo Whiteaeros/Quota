@@ -34,6 +34,8 @@
 
 #include "tsm_abi.h"
 #include "stats_render.h"
+#include "stats_perf.h"
+#include "stats_sample_range.h"
 #include "mine_history.h"
 #include "mine_render.h"
 
@@ -118,18 +120,18 @@ static bool ValidateSnapshot(const MineRenderBuilding* building)
     return true;
 }
 
-static bool BuildAndDraw(void* game, unsigned char* window, float* newBottom)
+// Keep the game loads in the callee of the local SEH guard. A window or
+// building that went away is not a fault in the renderer.
+static __declspec(noinline) bool ReadPanelSubject(unsigned char* window, unsigned char*& building, float& bottom)
 {
-    if (!Readable(window + W_HIDDEN, 1) || *(unsigned char*)(window + W_HIDDEN) != 0 ||
-        !Readable(window + W_BUILDING, sizeof(void*)) ||
-        !Readable(window + W_BOTTOM, sizeof(float)))
+    if (!StatsSampleRange(window, W_BOTTOM + sizeof(float)) || window[W_HIDDEN])
         return RejectMineHook(0x001, "window_subject_or_bottom");
-    unsigned char* building = *(unsigned char**)(window + W_BUILDING);
-    if (!building || !Readable(building + B_TYPEDESC, sizeof(void*)))
+    building = *(unsigned char**)(window + W_BUILDING);
+    if (!StatsSampleRange(building, B_TYPEDESC + sizeof(void*)))
         return RejectMineHook(0x002, "building_or_typedesc");
     unsigned char* typeDesc = *(unsigned char**)(building + B_TYPEDESC);
-    if (!typeDesc || !Readable(typeDesc + T_BUILDING_TYPE, sizeof(int)) ||
-        !Readable(typeDesc + g_config.depositTypeOffset, sizeof(int)))
+    if (!StatsSampleRange(typeDesc, T_BUILDING_TYPE + sizeof(int)) ||
+        !StatsSampleRange(typeDesc + g_config.depositTypeOffset, sizeof(int)))
         return RejectMineHook(0x004, "typedesc_fields");
     // FAMILY GATE: type 7 only (this builder also serves type 0x5C water wells),
     // and among type 7 only ore/gravel deposits (4 is forestry, 8/9 are water
@@ -147,6 +149,18 @@ static bool BuildAndDraw(void* game, unsigned char* window, float* newBottom)
         return RejectMineHook(0x010, "deposit_type_out_of_family");
     }
 
+    bottom = *(float*)(window + W_BOTTOM);
+    return true;
+}
+
+static __declspec(noinline) bool PanelSubject(unsigned char* window, unsigned char*& building, float& bottom)
+{
+    __try { return ReadPanelSubject(window, building, bottom); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool BuildAndDraw(void* game, unsigned char* window, unsigned char* building, float* newBottom)
+{
     bool found = MineHistoryCopyBuildingForPointer(building, &g_buildingScratch);
     if (found && !ValidateSnapshot(&g_buildingScratch))
         return RejectMineHook(0x020, "snapshot_validation");
@@ -156,6 +170,32 @@ static bool BuildAndDraw(void* game, unsigned char* window, float* newBottom)
         InterlockedCompareExchange(&g_interactionConfigured, 0, 0) ? 1 : 0,
         newBottom);
     return drawn ? true : RejectMineHook(0x040, "shared_draw_returned_false");
+}
+
+// Keep the first load and the final write in the SEH-protected call, not in
+// the hook's own frame where an optimizer can move a load before __try.
+static __declspec(noinline) void DrawPanel(void* game, void* window)
+{
+    LONG threadId = (LONG)GetCurrentThreadId();
+    float newBottom = 0.0f;
+    unsigned char* bytes = (unsigned char*)window;
+    unsigned char* building;
+    float originalBottom;
+    if (!PanelSubject(bytes, building, originalBottom)) return;
+    if (BuildAndDraw(game, bytes, building, &newBottom) &&
+        _finite(originalBottom) &&
+        _finite(newBottom) && newBottom >= originalBottom &&
+        newBottom - originalBottom <= 1200.0f)
+    {
+        InterlockedIncrement64(&g_panelsDrawn);
+        if (InterlockedCompareExchange(&g_panelLogged, 1, 0) == 0)
+            g_host->log("stats mine extraction lane active thread=%ld", threadId);
+        // A compact-only panel uses the native header, not extra content space.
+        if (newBottom > originalBottom)
+            *(volatile float*)(bytes + W_BOTTOM) = newBottom;
+    }
+    else
+        RejectMineHook(0x100, "post_draw_bottom_validation");
 }
 
 static void MinePanelHook(void* game, void* window)
@@ -177,34 +217,15 @@ static void MinePanelHook(void* game, void* window)
         RejectMineHook(0x080, "shared_render_thread_owner");
         return;
     }
-    LONG threadId = (LONG)GetCurrentThreadId();
-    __try
-    {
-        float newBottom = 0.0f;
-        unsigned char* bytes = (unsigned char*)window;
-        float originalBottom = Readable(bytes + W_BOTTOM, sizeof(float))
-            ? *(float*)(bytes + W_BOTTOM) : 0.0f;
-        if (BuildAndDraw(game, bytes, &newBottom) &&
-            Readable(bytes + W_BOTTOM, sizeof(float)) && _finite(originalBottom) &&
-            _finite(newBottom) && newBottom >= originalBottom &&
-            newBottom - originalBottom <= 1200.0f)
-        {
-            InterlockedIncrement64(&g_panelsDrawn);
-            if (InterlockedCompareExchange(&g_panelLogged, 1, 0) == 0)
-                g_host->log("stats mine extraction lane active thread=%ld", threadId);
-            // A compact-only panel uses the native header, not extra content space.
-            if (newBottom > originalBottom)
-                *(volatile float*)(bytes + W_BOTTOM) = newBottom;
-        }
-        else
-            RejectMineHook(0x100, "post_draw_bottom_validation");
-    }
+    const auto start = StatsPerfNow();
+    __try { DrawPanel(game, window); }
     __except (g_host->faultFilter("stats mine extraction lane", GetExceptionInformation()))
     {
         InterlockedIncrement64(&g_renderFaults);
         InterlockedExchange(&g_renderEnabled, 0);
         g_host->log("stats mine extraction lane disabled after a fault; vanilla UI remains active");
     }
+    StatsPerfRender(start);
 }
 
 void MineRenderInit(const TsmHost* host, unsigned char* exeBase,

@@ -203,7 +203,7 @@ struct MineHistoryHealth
     char canary[MINE_CANARY_CAPACITY];      // which canary tripped, "" when none
 };
 
-// Init performs no game calls. host->readablePtr is the only game-memory seam.
+// Init performs no game calls. The simulation-thread sampler guards its own reads with SEH.
 bool MineHistoryInit(const TsmHost* host, const MineHistoryConfig* config);
 void MineHistoryReset(void);
 void MineHistoryBeginDispatch(const MineDispatchContext* context);

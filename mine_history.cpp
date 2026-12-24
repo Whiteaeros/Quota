@@ -5,8 +5,8 @@
 //
 // Rides the EXISTING per-tick building dispatcher (exe+0x1523B0) through
 // stats.cpp's building walk - it installs no hook of its own. Read-only:
-// every game dereference goes through host->readablePtr, inside the caller's
-// SEH region, and nothing here allocates, blocks or touches the UI.
+// every game dereference is range-checked and protected by local SEH,
+// and nothing here allocates, blocks or touches the UI.
 //
 // THE ONE LOAD-BEARING FACT (MINE_STATS_RE.md section 4.2, confirmed by a live
 // probe run: a coal mine read ddc=66.2 against maxrate=924):
@@ -43,6 +43,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "history_reporter.h"
+#include "stats_history_index.h"
+#include "stats_sample_range.h"
 #include <errno.h>
 #include <float.h>
 #include <limits.h>
@@ -230,6 +232,12 @@ static int g_dispatchCount;
 static int g_overflowLogged;
 static Sample g_samples[MINE_HISTORY_MAX_SAMPLES];
 static Identity g_identities[MINE_HISTORY_MAX_BUILDINGS];
+static StatsHistoryIndex<MINE_HISTORY_MAX_BUILDINGS,
+    StatsTrackedIndex<MINE_HISTORY_MAX_BUILDINGS, STATS_TRACK_MINE>> g_byAddress;
+static StatsHistoryIndex<MINE_HISTORY_MAX_BUILDINGS> g_byPosition;
+static StatsIndex<MINE_HISTORY_MAX_BUILDINGS> g_publishedIndex;
+static int g_identityCount; // used slots form a prefix; eviction reuses one in place
+static bool g_noReclaimable;
 static int g_nextLogicalId;
 static long long g_activeLoadState;
 static char g_activeFolder[MINE_FOLDER_CAPACITY];
@@ -325,12 +333,6 @@ static_assert(sizeof(g_render) < 2 * 1024 * 1024, "mine render budget exceeded")
 
 // --- small guarded helpers ----------------------------------------------------
 
-static bool Readable(const void* pointer, size_t size)
-{
-    return pointer && g_host && g_host->readablePtr &&
-           g_host->readablePtr(pointer, size) != 0;
-}
-
 static bool FiniteNonnegative(double value)
 {
     return _finite(value) != 0 && value >= 0.0;
@@ -367,9 +369,9 @@ static bool SafeComponent(const char* text, size_t capacity)
 
 // Reads a NUL-terminated inline ASCII name out of a game struct. Any byte
 // outside the printable range is the tell of a stale pointer, and refuses.
-static bool ReadInlineName(const unsigned char* source, char* out, size_t capacity)
+static __declspec(noinline) bool ReadInlineNameFields(const unsigned char* source, char* out, size_t capacity)
 {
-    if (!source || !out || capacity < 2 || !Readable(source, capacity)) return false;
+    if (!source || !out || capacity < 2 || !StatsSampleRange(source, capacity)) return false;
     const unsigned char* end = (const unsigned char*)memchr(source, 0, capacity);
     if (!end || end == source) return false;
     size_t length = (size_t)(end - source);
@@ -379,6 +381,12 @@ static bool ReadInlineName(const unsigned char* source, char* out, size_t capaci
     memcpy(out, source, length);
     out[length] = 0;
     return true;
+}
+
+static __declspec(noinline) bool ReadInlineName(const unsigned char* source, char* out, size_t capacity)
+{
+    __try { return ReadInlineNameFields(source, out, capacity); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 static unsigned long long HashBytes(unsigned long long hash, const void* bytes, size_t count)
@@ -524,9 +532,9 @@ static bool Reject(int reason, const unsigned char* typeDesc)
 // then the native-registry index rule), so a tonne on a mine panel is the same
 // tonne the factory and warehouse panels print. Unknown stays UNKNOWN - the
 // renderer prints "units", it does not guess tonnes.
-static int ResourceUnitKind(const unsigned char* resource, const char* name)
+static __declspec(noinline) int ResourceUnitKindFields(const unsigned char* resource, const char* name)
 {
-    if (!resource || !Readable(resource + 0x44, sizeof(int))) return STATS_UNIT_UNKNOWN;
+    if (!resource || !StatsSampleRange(resource + 0x44, sizeof(int))) return STATS_UNIT_UNKNOWN;
     int sentinel = *(const int*)(resource + 0x44);
     if (sentinel == -2) return STATS_UNIT_ELECTRIC;
     if (sentinel == -5) return STATS_UNIT_HEAT;
@@ -536,7 +544,7 @@ static int ResourceUnitKind(const unsigned char* resource, const char* name)
     if (!g_config.exeBase || !g_config.resourceVectorRva || !g_config.resourceStride)
         return STATS_UNIT_UNKNOWN;
     const unsigned char* slot = g_config.exeBase + g_config.resourceVectorRva;
-    if (!Readable(slot, sizeof(void*) * 2)) return STATS_UNIT_UNKNOWN;
+    if (!StatsSampleRange(slot, sizeof(void*) * 2)) return STATS_UNIT_UNKNOWN;
     const unsigned char* begin = *(const unsigned char* const*)slot;
     const unsigned char* end = *(const unsigned char* const*)(slot + sizeof(void*));
     ULONG_PTR a = (ULONG_PTR)begin, b = (ULONG_PTR)end, r = (ULONG_PTR)resource;
@@ -548,13 +556,19 @@ static int ResourceUnitKind(const unsigned char* resource, const char* name)
     return index <= 60 ? STATS_UNIT_MASS : STATS_UNIT_UNKNOWN;
 }
 
+static __declspec(noinline) int ResourceUnitKind(const unsigned char* resource, const char* name)
+{
+    __try { return ResourceUnitKindFields(resource, name); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return STATS_UNIT_UNKNOWN; }
+}
+
 // Reads the single-entry production recipe: typeDesc+0x8C8 begin / +0x6C0 end,
 // entry stride 0x10, entry = { Resource* +0x00, float ratePerWorkday +0x08 }.
-static bool ReadProduction(const unsigned char* typeDesc, Sample* sample)
+static __declspec(noinline) bool ReadProductionFields(const unsigned char* typeDesc, Sample* sample)
 {
     unsigned beginOffset = g_config.productionRecipesOffset;
     unsigned stride = g_config.recipeEntrySize;
-    if (!stride || !Readable(typeDesc + beginOffset, sizeof(void*) * 2)) return false;
+    if (!stride || !StatsSampleRange(typeDesc + beginOffset, sizeof(void*) * 2)) return false;
     const unsigned char* begin = *(const unsigned char* const*)(typeDesc + beginOffset);
     const unsigned char* end =
         *(const unsigned char* const*)(typeDesc + beginOffset + sizeof(void*));
@@ -562,11 +576,11 @@ static bool ReadProduction(const unsigned char* typeDesc, Sample* sample)
     ULONG_PTR a = (ULONG_PTR)begin, b = (ULONG_PTR)end;
     if (!begin || !end || b < a || ((b - a) % stride) != 0) return false;
     unsigned long long count = (b - a) / stride;
-    if (count == 0 || count > 16 || !Readable(begin, (size_t)(b - a))) return false;
+    if (count == 0 || count > 16 || !StatsSampleRange(begin, (size_t)(b - a))) return false;
     // A mine has exactly one production entry; the first is the extracted good.
     const unsigned char* resource = *(const unsigned char* const*)begin;
     float rate = *(const float*)(begin + sizeof(void*));
-    if (!ReadInlineName(resource + g_config.typeDescNameOffset,
+    if (!resource || !ReadInlineName(resource + g_config.typeDescNameOffset,
                         sample->resource, sizeof(sample->resource)))
         return false;
     if (!_finite(rate) || rate <= 0.0f) return false;
@@ -576,17 +590,23 @@ static bool ReadProduction(const unsigned char* typeDesc, Sample* sample)
     return true;
 }
 
+static __declspec(noinline) bool ReadProduction(const unsigned char* typeDesc, Sample* sample)
+{
+    __try { return ReadProductionFields(typeDesc, sample); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 // V10 canary only. The on-site output store at building+0x970 is NOT drawn in
 // M-1; this walk exists purely so that a struct-layout surprise on the mine
 // object is caught before the extraction number is believed. It counts only
 // STRUCTURALLY IMPOSSIBLE results, never merely surprising ones.
-static bool StockPlausible(const unsigned char* building)
+static __declspec(noinline) bool StockPlausibleFields(const unsigned char* building)
 {
     unsigned vec = g_config.storageVectorOffset;
     unsigned stride = g_config.storageRecordStride;
     unsigned entryStride = g_config.storageEntryStride;
     if (!vec || !stride || !entryStride) return true;
-    if (!Readable(building + vec, sizeof(void*) * 3)) return true;  // unknown, not wrong
+    if (!StatsSampleRange(building + vec, sizeof(void*) * 3)) return true;  // unknown, not wrong
     const unsigned char* begin = *(const unsigned char* const*)(building + vec);
     const unsigned char* end =
         *(const unsigned char* const*)(building + vec + sizeof(void*));
@@ -598,7 +618,7 @@ static bool StockPlausible(const unsigned char* building)
     unsigned long long records = (b - a) / stride;
     if (records > g_config.storageRecordCap) return false;
     if (records == 0) return true;
-    if (!Readable(begin, (size_t)(b - a))) return true;
+    if (!StatsSampleRange(begin, (size_t)(b - a))) return true;
     for (unsigned long long i = 0; i < records; ++i)
     {
         const unsigned char* record = begin + (size_t)i * stride;
@@ -615,7 +635,7 @@ static bool StockPlausible(const unsigned char* building)
         unsigned long long entryCount = (e1 - e0) / entryStride;
         if (entryCount > 256) return false;
         if (!entryCount) continue;
-        if (!Readable(entries, (size_t)(e1 - e0))) return true;
+        if (!StatsSampleRange(entries, (size_t)(e1 - e0))) return true;
         double total = 0.0;
         for (unsigned long long j = 0; j < entryCount; ++j)
         {
@@ -630,7 +650,28 @@ static bool StockPlausible(const unsigned char* building)
     return true;
 }
 
+static __declspec(noinline) bool StockPlausible(const unsigned char* building)
+{
+    __try { return StockPlausibleFields(building); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return true; }
+}
+
 // --- sampling -----------------------------------------------------------------
+
+// Keep raw loads in non-inlined callees of the SEH wrappers. Individual
+// fields have different failure policies: a stale rate is not a demolition,
+// and neither an unreadable optional store nor a missing name trips a canary.
+template<class T> static __declspec(noinline) T LoadField(const unsigned char* address)
+{
+    return *(const volatile T*)address;
+}
+
+template<class T> static __declspec(noinline) bool ReadField(const unsigned char* address, T* out)
+{
+    if (!StatsSampleRange(address, sizeof(T))) return false;
+    __try { *out = LoadField<T>(address); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 
 static bool ReadSample(void* buildingPointer, void* typeDescriptorPointer,
                        int primaryType, Sample* sample)
@@ -642,25 +683,25 @@ static bool ReadSample(void* buildingPointer, void* typeDescriptorPointer,
     InterlockedIncrement64(&g_observed);
     if (!building || !typeDesc || primaryType != (int)g_config.mineType)
         return Reject(REJ_ARGS, NULL);
-    if (!Readable(building + g_config.buildingTypeDescOffset, sizeof(void*)) ||
-        *(const void* const*)(building + g_config.buildingTypeDescOffset) != typeDesc)
+    const void* actualType;
+    int type, depositType;
+    if (!ReadField(building + g_config.buildingTypeDescOffset, &actualType) || actualType != typeDesc)
         return Reject(REJ_TYPEDESC, NULL);
-    if (!Readable(typeDesc + g_config.typeDescTypeOffset, sizeof(int)) ||
-        *(const int*)(typeDesc + g_config.typeDescTypeOffset) != primaryType)
+    if (!ReadField(typeDesc + g_config.typeDescTypeOffset, &type) || type != primaryType)
         return Reject(REJ_TYPE, typeDesc);
-    if (!Readable(typeDesc + g_config.depositTypeOffset, sizeof(int)))
+    if (!ReadField(typeDesc + g_config.depositTypeOffset, &depositType))
         return Reject(REJ_DEPOSIT_READ, typeDesc);
-    if (!Readable(building + g_config.serializationIndexOffset, sizeof(int)) ||
-        !Readable(building + g_config.positionXOffset, sizeof(float)) ||
-        !Readable(building + g_config.positionZOffset, sizeof(float)) ||
-        !Readable(building + g_config.completionOffset, sizeof(float)))
+    float x, z, completion;
+    if (!ReadField(building + g_config.serializationIndexOffset, &sample->serializationIndex) ||
+        !ReadField(building + g_config.positionXOffset, &x) ||
+        !ReadField(building + g_config.positionZOffset, &z) ||
+        !ReadField(building + g_config.completionOffset, &completion))
         return Reject(REJ_FIELDS, typeDesc);
 
     // FAMILY GATE. Primary type 7 covers ore, gravel AND forestry (deposit type
     // 4); the same panel builder additionally serves type 0x5C water wells.
     // M-1 collects ore/gravel only - everything else is skipped rather than
     // measured with a model that was never validated for it.
-    int depositType = *(const int*)(typeDesc + g_config.depositTypeOffset);
     if (depositType >= 0 && depositType <= 31)
         InterlockedOr(&g_depositSeen, (LONG)(1u << depositType));
     if (depositType < 0 || depositType > 31 ||
@@ -671,9 +712,6 @@ static bool ReadSample(void* buildingPointer, void* typeDescriptorPointer,
     }
     sample->depositType = depositType;
 
-    float x = *(const float*)(building + g_config.positionXOffset);
-    float z = *(const float*)(building + g_config.positionZOffset);
-    float completion = *(const float*)(building + g_config.completionOffset);
     if (!_finite(x) || !_finite(z) || !_finite(completion) ||
         !Quantize(x, &sample->quantizedX) || !Quantize(z, &sample->quantizedZ))
         return Reject(REJ_GEOMETRY, typeDesc);
@@ -708,14 +746,11 @@ static bool ReadSample(void* buildingPointer, void* typeDescriptorPointer,
     else if (strcmp(sample->definition, serialized) != 0)
         InterlockedIncrement64(&g_softNameMismatch);
 
-    sample->serializationIndex = *(const int*)(building + g_config.serializationIndexOffset);
     // Likewise the demolished byte: if it cannot be read, that is unknown, and
     // "unknown" must not silently delete the building from the history. Count it
     // and fall back to the completion scalar, which is corroborated for type 7.
-    int demolished = 0;
-    if (Readable(building + g_config.demolishedOffset, sizeof(unsigned char)))
-        demolished = *(const unsigned char*)(building + g_config.demolishedOffset) != 0;
-    else
+    unsigned char demolished = 0;
+    if (!ReadField(building + g_config.demolishedOffset, &demolished))
         InterlockedIncrement64(&g_softDemolished);
     sample->lifecycle = demolished ? 2 : (completion >= 0.9999f ? 1 : 0);
     sample->operational = sample->lifecycle == 1;
@@ -733,14 +768,11 @@ static bool ReadSample(void* buildingPointer, void* typeDescriptorPointer,
     sample->signature = MineSignature(sample->definition, depositType, sample->resource);
     if (!sample->operational) return true;
 
-    if (Readable(building + g_config.rateOffset, sizeof(float)))
+    float rate;
+    if (ReadField(building + g_config.rateOffset, &rate) && _finite(rate) && rate >= 0.0f)
     {
-        float rate = *(const float*)(building + g_config.rateOffset);
-        if (_finite(rate) && rate >= 0.0f)
-        {
-            sample->rate = (double)rate;
-            sample->rateValid = 1;
-        }
+        sample->rate = (double)rate;
+        sample->rateValid = 1;
     }
     return true;
 }
@@ -1011,19 +1043,12 @@ static Identity* FindIdentity(const Sample* sample, bool claim, int* replacedLog
 {
     if (replacedLogicalId) *replacedLogicalId = 0;
     Identity* exact = NULL; Identity* pointer = NULL;
-    Identity* freeSlot = NULL; Identity* retired = NULL; Identity* unboundReplacement = NULL;
+    Identity* unboundReplacement = NULL;
     int exactCount = 0, pointerCount = 0;
-    for (int i = 0; i < MINE_HISTORY_MAX_BUILDINGS; ++i)
+    for (int i = g_byPosition.findPosition(sample->quantizedX, sample->quantizedZ);
+         i >= 0; i = g_byPosition.next(i))
     {
         Identity* identity = &g_identities[i];
-        if (!identity->used) { if (!freeSlot) freeSlot = identity; continue; }
-        // Reusable: demolished, or carried over from the save and never seen since.
-        // The wait matters: on the first dispatch after a load every carried-over
-        // mine is still unseen, and the rest of this walk may yet find it.
-        bool stale = !identity->operational &&
-            identity->missedScans >= MINE_IDENTITY_STALE_TICKS;
-        if ((identity->retired || stale) &&
-            (!retired || identity->lastSeenTick < retired->lastSeenTick)) retired = identity;
         if (!identity->liveBound && !identity->building &&
             identity->quantizedX == sample->quantizedX &&
             identity->quantizedZ == sample->quantizedZ)
@@ -1043,12 +1068,30 @@ static Identity* FindIdentity(const Sample* sample, bool claim, int* replacedLog
     if (pointerCount > 1) return NULL;
     if (!claim || g_nextLogicalId <= 0 ||
         g_nextLogicalId > HISTORY_PERSISTENCE_MAX_LOGICAL_ID) return NULL;
-    if (!freeSlot)
+    Identity* freeSlot = NULL;
+    if (g_identityCount < MINE_HISTORY_MAX_BUILDINGS) freeSlot = &g_identities[g_identityCount++];
+    else
     {
-        freeSlot = unboundReplacement ? unboundReplacement : retired;
+        freeSlot = unboundReplacement;
+        if (!freeSlot && !g_noReclaimable)
+        {
+            // Wait for a full run of missed scans before evicting an unseen
+            // seed: this dispatch might still reach it later in the walk.
+            for (int i = 0; i < g_identityCount; ++i)
+            {
+                Identity* candidate = &g_identities[i];
+                bool stale = !candidate->operational && candidate->missedScans >= MINE_IDENTITY_STALE_TICKS;
+                if ((candidate->retired || stale) &&
+                    (!freeSlot || candidate->lastSeenTick < freeSlot->lastSeenTick)) freeSlot = candidate;
+            }
+            if (!freeSlot) g_noReclaimable = true;
+        }
         if (!freeSlot) return NULL;
         if (replacedLogicalId) *replacedLogicalId = freeSlot->logicalId;
         CloseBucket(freeSlot, 1);
+        int slot = (int)(freeSlot - g_identities);
+        g_byAddress.erase(freeSlot->building, slot);
+        g_byPosition.erasePosition(freeSlot->quantizedX, freeSlot->quantizedZ, slot);
     }
     memset(freeSlot, 0, sizeof(*freeSlot));
     freeSlot->logicalId = g_nextLogicalId++;
@@ -1085,6 +1128,18 @@ static void UpdateIdentity(Identity* identity, const Sample* sample, int replace
         memset(&identity->span, 0, sizeof(identity->span));
         identity->totalPartial = 0;
         identity->firstSeen = 0;
+    }
+    int slot = (int)(identity - g_identities);
+    if (!identity->signature || identity->quantizedX != sample->quantizedX ||
+        identity->quantizedZ != sample->quantizedZ)
+    {
+        g_byPosition.erasePosition(identity->quantizedX, identity->quantizedZ, slot);
+        g_byPosition.putPosition(sample->quantizedX, sample->quantizedZ, slot);
+    }
+    if (identity->building != sample->building)
+    {
+        g_byAddress.erase(identity->building, slot);
+        g_byAddress.put(sample->building, slot);
     }
     identity->serializationIndex = sample->serializationIndex;
     identity->quantizedX = sample->quantizedX;
@@ -1133,8 +1188,17 @@ static void UpdateIdentity(Identity* identity, const Sample* sample, int replace
     if (persistenceChanged) PushIdentityEvent(identity, replacedLogicalId);
 }
 
+static void ResetIdentities()
+{
+    g_byAddress.clear();
+    g_byPosition.clear();
+    g_identityCount = 0;
+    memset(g_identities, 0, sizeof(g_identities));
+}
+
 static void AdoptIdentitySeed(void)
 {
+    if (g_adoptedIdentityRequest == g_nextContextRequest) return;
     static IdentitySeed seed; // sim thread only, and large for its stack
     for (int attempt = 0; attempt < 4; ++attempt)
     {
@@ -1158,10 +1222,8 @@ static void AdoptIdentitySeed(void)
                                  source->quantizedX, source->quantizedZ,
                                  source->signature))) duplicate = true;
             if (duplicate) continue;
-            Identity* destination = NULL;
-            for (int j = 0; j < MINE_HISTORY_MAX_BUILDINGS; ++j)
-                if (!g_identities[j].used) { destination = &g_identities[j]; break; }
-            if (!destination) break;
+            if (g_identityCount >= MINE_HISTORY_MAX_BUILDINGS) break;
+            Identity* destination = &g_identities[g_identityCount];
             int depositType = 0;
             char definition[MINE_DEFINITION_CAPACITY], resource[MINE_RESOURCE_CAPACITY];
             if (!DecodeIdentityDefinition(source->definition, &depositType,
@@ -1175,6 +1237,7 @@ static void AdoptIdentitySeed(void)
             destination->quantizedX = source->quantizedX;
             destination->quantizedZ = source->quantizedZ;
             destination->signature = source->signature;
+            g_byPosition.putPosition(destination->quantizedX, destination->quantizedZ, g_identityCount++);
             destination->depositType = depositType;
             destination->lifecycle = -1;
             destination->lastSeenTick = g_dispatch.observationTick;
@@ -1332,11 +1395,14 @@ static void AddInterval(Identity* identity, const Sample* sample, double weight)
 static void PublishRender(void)
 {
     InterlockedIncrement(&g_renderSequence);
+    g_publishedIndex.clear();
     int count = 0;
     for (int i = 0; i < MINE_HISTORY_MAX_BUILDINGS && count < MINE_HISTORY_MAX_BUILDINGS; ++i)
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || !identity->operational || !identity->building) continue;
+        if (g_publishedIndex.find(identity->building) < 0)
+            g_publishedIndex.put(identity->building, count);
         MineRenderBuilding* out = &g_render[count++];
         memset(out, 0, sizeof(*out));
         out->building = identity->building;
@@ -1973,7 +2039,7 @@ bool MineHistoryInit(const TsmHost* host, const MineHistoryConfig* config)
     g_config = *config;
     g_enabled = config->enabled != 0;
     if (!g_enabled) return true;
-    if (!host || !host->readablePtr || !host->baseDir) return false;
+    if (!host || !host->baseDir) return false;
     g_host = host;
     if (!g_config.mineType) g_config.mineType = 7;
     if (!g_config.depositMask) g_config.depositMask = MINE_DEPOSIT_MASK_ORE_GRAVEL;
@@ -1993,7 +2059,7 @@ void MineHistoryReset(void)
     if (!g_enabled) return;
     HistoryPersistenceCloseArchive(&g_reporter.archive);
     memset(g_samples, 0, sizeof(g_samples));
-    memset(g_identities, 0, sizeof(g_identities));
+    ResetIdentities();
     memset(g_render, 0, sizeof(g_render));
     memset(&g_dispatch, 0, sizeof(g_dispatch));
     memset(g_persistenceRing, 0, sizeof(g_persistenceRing));
@@ -2006,6 +2072,7 @@ void MineHistoryReset(void)
     g_dispatchOpen = 0;
     g_dispatchCount = 0;
     g_overflowLogged = 0;
+    g_publishedIndex.clear();
     g_renderCount = 0;
     g_renderSequence = 0;
     g_nextLogicalId = 1;
@@ -2048,7 +2115,7 @@ void MineHistoryBeginDispatch(const MineDispatchContext* context)
         // Save reload / rebuild seam. Everything in flight closes partial; archive
         // adoption then restores the selected branch prefix before live collection.
         for (int i = 0; i < MINE_HISTORY_MAX_BUILDINGS; ++i) CloseBucket(&g_identities[i], 1);
-        memset(g_identities, 0, sizeof(g_identities));
+        ResetIdentities();
         g_nextLogicalId = 1;
         g_identityReady = 0;
         g_archiveReady = 0;
@@ -2058,6 +2125,7 @@ void MineHistoryBeginDispatch(const MineDispatchContext* context)
         CopyFixed(context->epoch, g_activeEpoch, sizeof(g_activeEpoch));
         g_dateValid = g_pendingGap = 0;
         InterlockedIncrement(&g_renderSequence);
+        g_publishedIndex.clear();
         g_renderCount = 0;
         MemoryBarrier();
         InterlockedIncrement(&g_renderSequence);
@@ -2082,8 +2150,8 @@ void MineHistoryObserveBuilding(void* building, void* guardedTypeDescriptor, int
     if (!ReadSample(building, guardedTypeDescriptor, primaryType, &local))
     {
         // It cannot be read, but it is still there.
-        for (int i = 0; i < MINE_HISTORY_MAX_BUILDINGS; ++i)
-            if (building && g_identities[i].used && g_identities[i].building == building)
+        for (int i = g_byAddress.find(building); i >= 0; i = g_byAddress.next(i))
+            if (g_identities[i].building == building)
                 g_identities[i].lastSeenTick = g_dispatch.observationTick;
         return;
     }
@@ -2126,10 +2194,11 @@ void MineHistoryObserveBuildingTypeChange(void* building, int primaryType)
 {
     if (!g_enabled || !InterlockedCompareExchange(&g_dispatchOpen, 0, 0) ||
         primaryType == (int)g_config.mineType || !building) return;
-    for (int i = 0; i < MINE_HISTORY_MAX_BUILDINGS; ++i)
+    int i = g_byAddress.find(building);
+    if (i >= 0)
     {
         Identity* identity = &g_identities[i];
-        if (!identity->used || identity->building != building) continue;
+        g_byAddress.erase(building, i);
         CloseBucket(identity, 1);
         ++identity->generation;
         identity->dayCount = 0;
@@ -2143,7 +2212,6 @@ void MineHistoryObserveBuildingTypeChange(void* building, int primaryType)
         identity->building = NULL;
         identity->liveBound = 0;
         PushIdentityEvent(identity, 0);
-        break;
     }
 }
 
@@ -2154,7 +2222,10 @@ void MineHistoryEndDispatch(void)
     bool validDate = g_dateValid && g_year == g_dispatch.year && g_day == g_dispatch.day;
     bool paused = _finite(g_dispatch.elapsedWeight) && g_dispatch.elapsedWeight == 0.0;
     bool validWeight = _finite(g_dispatch.elapsedWeight) && g_dispatch.elapsedWeight > 0.0;
-    for (int i = 0; i < MINE_HISTORY_MAX_BUILDINGS; ++i) g_identities[i].sample = NULL;
+    // The claim phase only admits operational buildings. Once no slot can
+    // be reclaimed the remaining newcomers need not repeat that scan.
+    g_noReclaimable = false;
+    for (int i = 0; i < g_identityCount; ++i) g_identities[i].sample = NULL;
     for (int i = 0; i < g_dispatchCount; ++i)
     {
         int replacedLogicalId = 0;
@@ -2190,6 +2261,7 @@ void MineHistoryEndDispatch(void)
             CloseBucket(identity, 1);
             identity->operational = 0;
             identity->retired = 1;
+            g_byAddress.erase(identity->building, i);
             identity->building = NULL;
         }
     }
@@ -2226,12 +2298,9 @@ bool MineHistoryCopyBuildingForPointer(void* building, MineRenderBuilding* out)
     {
         LONG before = InterlockedCompareExchange(&g_renderSequence, 0, 0);
         if (before & 1) continue;
-        bool found = false;
-        int count = g_renderCount;
-        if (count < 0 || count > MINE_HISTORY_MAX_BUILDINGS) count = 0;
-        for (int i = 0; i < count; ++i)
-            if (g_render[i].building == building)
-            { memcpy(out, &g_render[i], sizeof(*out)); found = true; break; }
+        int i = g_publishedIndex.find(building);
+        bool found = i >= 0 && i < g_renderCount && g_render[i].building == building;
+        if (found) memcpy(out, &g_render[i], sizeof(*out));
         MemoryBarrier();
         LONG after = InterlockedCompareExchange(&g_renderSequence, 0, 0);
         if (before == after && !(after & 1)) return found;

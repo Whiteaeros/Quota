@@ -13,6 +13,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "history_reporter.h"
+#include "stats_history_index.h"
+#include "stats_sample_range.h"
 #include "stats_crew.h"
 #include <float.h>
 #include <limits.h>
@@ -143,10 +145,22 @@ void* g_nativeUsageWater;
 WaterDispatchContext g_context;
 volatile LONG g_open; // written here, read by the health line of another thread
 Series g_series[WATER_HISTORY_MAX_BUILDINGS];
-// The addresses in g_series, close together: every other building of the republic is
-// compared with them on every tick.
-void* g_tracked[WATER_HISTORY_MAX_BUILDINGS];
-int g_trackedCount;
+static StatsHistoryIndex<WATER_HISTORY_MAX_BUILDINGS,
+    StatsTrackedIndex<WATER_HISTORY_MAX_BUILDINGS, STATS_TRACK_WATER>> g_byAddress;
+static StatsHistoryIndex<WATER_HISTORY_MAX_BUILDINGS> g_byPosition;
+static StatsIndex<WATER_HISTORY_MAX_BUILDINGS> g_publishedIndex;
+static int g_firstUnused, g_firstGone;
+
+static void ResetSeries()
+{
+    g_byAddress.clear();
+    g_byPosition.clear();
+    g_firstUnused = 0;
+    g_firstGone = WATER_HISTORY_MAX_BUILDINGS;
+    memset(g_series, 0, sizeof(g_series));
+}
+// Type changes apply only to buildings already tracked on the preceding walk.
+StatsIndex<WATER_HISTORY_MAX_BUILDINGS> g_tracked;
 int g_nextLogicalId;
 long long g_activeLoadState;
 char g_activeFolder[WATER_HISTORY_FOLDER_CAPACITY];
@@ -185,11 +199,6 @@ static_assert(WATER_HISTORY_MAX_BUILDINGS <= WATER_IDENTITY_EVENT_CAPACITY,
               "one dispatch can announce every plant at once");
 
 bool FiniteNonnegative(double value) { return _finite(value) != 0 && value >= 0.0; }
-
-bool Readable(const void* pointer, size_t size)
-{
-    return pointer && g_host && g_host->readablePtr && g_host->readablePtr(pointer, size) != 0;
-}
 
 bool CopyFixed(const char* source, char* destination, size_t capacity)
 {
@@ -525,7 +534,7 @@ bool PrepareDate(int year, int day)
 
 bool ReadName(const unsigned char* source, char* out, size_t capacity)
 {
-    if (!Readable(source, capacity)) return false;
+    if (!StatsSampleRange(source, capacity)) return false;
     const unsigned char* end = (const unsigned char*)memchr(source, 0, capacity);
     if (!end || end == source) return false;
     for (const unsigned char* at = source; at < end; ++at)
@@ -536,12 +545,12 @@ bool ReadName(const unsigned char* source, char* out, size_t capacity)
 
 bool RecipeContains(unsigned char* typeDesc, unsigned offset, const void* expected)
 {
-    if (!Readable(typeDesc + offset, sizeof(void*) * 2)) return false;
+    if (!StatsSampleRange(typeDesc + offset, sizeof(void*) * 2)) return false;
     unsigned char* begin = *(unsigned char**)(typeDesc + offset);
     unsigned char* end = *(unsigned char**)(typeDesc + offset + sizeof(void*));
     if (!begin || end <= begin || (size_t)(end - begin) % g_config.recipeEntrySize != 0 ||
         (size_t)(end - begin) / g_config.recipeEntrySize > 16 ||
-        !Readable(begin, (size_t)(end - begin))) return false;
+        !StatsSampleRange(begin, (size_t)(end - begin))) return false;
     for (unsigned char* entry = begin; entry != end; entry += g_config.recipeEntrySize)
         if (*(void**)entry == expected) return true;
     return false;
@@ -549,8 +558,8 @@ bool RecipeContains(unsigned char* typeDesc, unsigned offset, const void* expect
 
 bool ReadWorkers(unsigned char* building, double* out)
 {
-    if (!Readable(building + g_config.workersBeginOffset, sizeof(void*)) ||
-        !Readable(building + g_config.workersEndOffset, sizeof(void*))) return false;
+    if (!StatsSampleRange(building + g_config.workersBeginOffset, sizeof(void*)) ||
+        !StatsSampleRange(building + g_config.workersEndOffset, sizeof(void*))) return false;
     ULONG_PTR begin = *(ULONG_PTR*)(building + g_config.workersBeginOffset);
     ULONG_PTR end = *(ULONG_PTR*)(building + g_config.workersEndOffset);
     if (end < begin || (!begin && end) || (end - begin) % sizeof(void*) != 0 ||
@@ -567,19 +576,19 @@ enum ReadResult
     READ_OK
 };
 
-ReadResult ReadPlant(void* buildingPointer, void* typeDescriptorPointer, int primaryType,
+__declspec(noinline) ReadResult ReadPlantFields(void* buildingPointer, void* typeDescriptorPointer, int primaryType,
                      Sample* sample)
 {
     memset(sample, 0, sizeof(*sample));
     unsigned char* building = (unsigned char*)buildingPointer;
     unsigned char* typeDesc = (unsigned char*)typeDescriptorPointer;
     if (!building || !typeDesc ||
-        !Readable(building + g_config.buildingTypeDescOffset, sizeof(void*)) ||
+        !StatsSampleRange(building + g_config.buildingTypeDescOffset, sizeof(void*)) ||
         *(void**)(building + g_config.buildingTypeDescOffset) != typeDesc ||
-        !Readable(typeDesc + g_config.typeDescTypeOffset, sizeof(int)) ||
+        !StatsSampleRange(typeDesc + g_config.typeDescTypeOffset, sizeof(int)) ||
         *(int*)(typeDesc + g_config.typeDescTypeOffset) != primaryType ||
-        !Readable(building + g_config.demolishedOffset, 1) ||
-        !Readable(building + g_config.completionOffset, sizeof(float))) return READ_FAILED;
+        !StatsSampleRange(building + g_config.demolishedOffset, 1) ||
+        !StatsSampleRange(building + g_config.completionOffset, sizeof(float))) return READ_FAILED;
     if (*(building + g_config.demolishedOffset)) return READ_DEMOLISHED;
     float completion = *(float*)(building + g_config.completionOffset);
     if (!_finite(completion)) return READ_FAILED;
@@ -591,9 +600,9 @@ ReadResult ReadPlant(void* buildingPointer, void* typeDescriptorPointer, int pri
     const void* expected = primaryType == WATER_TREATMENT_TYPE_97 ? g_nativeWater : g_nativeUsageWater;
     if (!expected || !ReadName(typeDesc + g_config.typeDescNameOffset, sample->definition,
                                sizeof(sample->definition)) ||
-        !Readable(building + g_config.serializationIndexOffset, sizeof(int)) ||
-        !Readable(building + g_config.positionXOffset, sizeof(float)) ||
-        !Readable(building + g_config.positionZOffset, sizeof(float))) return READ_FAILED;
+        !StatsSampleRange(building + g_config.serializationIndexOffset, sizeof(int)) ||
+        !StatsSampleRange(building + g_config.positionXOffset, sizeof(float)) ||
+        !StatsSampleRange(building + g_config.positionZOffset, sizeof(float))) return READ_FAILED;
     if (!RecipeContains(typeDesc, g_config.consumptionRecipesOffset, expected) &&
         !RecipeContains(typeDesc, g_config.productionRecipesOffset, expected)) return READ_NOT_A_PLANT;
     double x = floor(*(float*)(building + g_config.positionXOffset) * 4.0 + 0.5);
@@ -605,9 +614,9 @@ ReadResult ReadPlant(void* buildingPointer, void* typeDescriptorPointer, int pri
     sample->qz = (int)z;
     sample->signature = WaterSignature(sample->definition, primaryType);
 
-    if (!Readable(building + g_config.processingRateOffset, sizeof(float)) ||
-        !Readable(building + g_config.productivityOffset, sizeof(float)) ||
-        !Readable(typeDesc + g_config.workersNeededOffset, sizeof(int)) ||
+    if (!StatsSampleRange(building + g_config.processingRateOffset, sizeof(float)) ||
+        !StatsSampleRange(building + g_config.productivityOffset, sizeof(float)) ||
+        !StatsSampleRange(typeDesc + g_config.workersNeededOffset, sizeof(int)) ||
         !ReadWorkers(building, &sample->workers)) return READ_FAILED;
     sample->rate = *(float*)(building + g_config.processingRateOffset);
     sample->productivity = *(float*)(building + g_config.productivityOffset);
@@ -619,18 +628,28 @@ ReadResult ReadPlant(void* buildingPointer, void* typeDescriptorPointer, int pri
     return FiniteNonnegative(sample->rate) && FiniteNonnegative(sample->productivity) ? READ_OK : READ_FAILED;
 }
 
+// A range check is not a page probe. Keep the raw reader out of the SEH
+// wrapper so even optimized builds protect the call and all nested loads.
+__declspec(noinline) ReadResult ReadPlant(void* building, void* type, int primaryType, Sample* sample)
+{
+    __try { return ReadPlantFields(building, type, primaryType, sample); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return READ_FAILED; }
+}
+
 // --- Which plant is which -------------------------------------------------------------------
 
 Series* FindByAddress(void* building)
 {
-    for (int i = 0; i < WATER_HISTORY_MAX_BUILDINGS; ++i)
-        if (g_series[i].used && g_series[i].building == building) return &g_series[i];
-    return NULL;
+    int i = g_byAddress.find(building);
+    return i >= 0 ? &g_series[i] : NULL;
 }
 
 void Retire(Series* series)
 {
     CloseBucket(series, true);
+    int slot = (int)(series - g_series);
+    if (slot < g_firstGone) g_firstGone = slot;
+    g_byAddress.erase(series->building, slot);
     series->building = NULL;
     series->gone = 1;
 }
@@ -638,12 +657,14 @@ void Retire(Series* series)
 Series* FindOrClaim(void* building, const Sample* sample)
 {
     Series* series = NULL;
-    for (int i = 0; i < WATER_HISTORY_MAX_BUILDINGS && !series; ++i)
+    for (int i = g_byPosition.findPosition(sample->qx, sample->qz);
+         i >= 0 && !series; i = g_byPosition.next(i))
         if (g_series[i].used && g_series[i].serial == sample->serial &&
             g_series[i].qx == sample->qx && g_series[i].qz == sample->qz &&
             g_series[i].signature == sample->signature) series = &g_series[i];
     if (series && !series->gone && (!series->building || series->building == building))
     {
+        if (!series->building) g_byAddress.put(building, (int)(series - g_series));
         series->building = building;
         return series;
     }
@@ -660,10 +681,15 @@ Series* FindOrClaim(void* building, const Sample* sample)
     }
     else
     {
-        for (int i = 0; i < WATER_HISTORY_MAX_BUILDINGS && !series; ++i)
-            if (!g_series[i].used) series = &g_series[i];
-        for (int i = 0; i < WATER_HISTORY_MAX_BUILDINGS && !series; ++i)
+        // Slots stay used until reset. Retirement can move the first
+        // reclaimable slot back; filling one moves it forward on demand.
+        while (g_firstUnused < WATER_HISTORY_MAX_BUILDINGS && g_series[g_firstUnused].used) ++g_firstUnused;
+        if (g_firstUnused < WATER_HISTORY_MAX_BUILDINGS) series = &g_series[g_firstUnused];
+        for (int i = g_firstGone; i < WATER_HISTORY_MAX_BUILDINGS && !series; ++i)
+        {
             if (g_series[i].gone) series = &g_series[i];
+            if (!series) ++g_firstGone;
+        }
         // Over the cap this plant goes without a history. No other plant notices.
         if (!series || g_nextLogicalId > HISTORY_PERSISTENCE_MAX_LOGICAL_ID)
         {
@@ -677,6 +703,14 @@ Series* FindOrClaim(void* building, const Sample* sample)
         if (series->used) replacedLogicalId = series->logicalId;
         ++g_nextLogicalId;
     }
+    int slot = (int)(series - g_series);
+    if (series->used)
+    {
+        g_byAddress.erase(series->building, slot);
+        g_byPosition.erasePosition(series->qx, series->qz, slot);
+    }
+    g_byAddress.put(building, slot);
+    g_byPosition.putPosition(sample->qx, sample->qz, slot);
     memset(series, 0, sizeof(*series));
     series->used = 1;
     series->building = building;
@@ -724,14 +758,17 @@ void Publish(void)
 {
     InterlockedIncrement(&g_publishSequence);
     MemoryBarrier();
+    g_publishedIndex.clear();
     g_publishedCount = 0;
-    g_trackedCount = 0;
+    g_tracked.clear();
     for (int i = 0; i < WATER_HISTORY_MAX_BUILDINGS; ++i)
     {
         const Series* series = &g_series[i];
         if (!series->used || !series->building) continue;
-        g_tracked[g_trackedCount++] = series->building;
+        g_tracked.put(series->building, i);
         if (!series->seen) continue;
+        if (g_publishedIndex.find(series->building) < 0)
+            g_publishedIndex.put(series->building, g_publishedCount);
         WaterRenderBuilding* out = &g_published[g_publishedCount++];
         out->building = series->building;
         out->loadState = series->loadState;
@@ -784,7 +821,7 @@ void AdoptSeed(void)
     if (g_adoptedRequest == g_nextContextRequest) return;
     LONG before = InterlockedCompareExchange(&g_seed.sequence, 0, 0);
     if ((before & 1) || g_seed.request != g_nextContextRequest) return;
-    memset(g_series, 0, sizeof(g_series));
+    ResetSeries();
     int identities = g_seed.identityCount, rows = g_seed.rowCount;
     if (identities < 0 || identities > WATER_HISTORY_MAX_BUILDINGS || rows < 0 ||
         rows > WATER_ARCHIVE_ROW_CAPACITY) return;
@@ -804,6 +841,7 @@ void AdoptSeed(void)
         series->signature = source->signature;
         series->identityQueued = 1;
         series->span = g_seed.spans[i];
+        g_byPosition.putPosition(series->qx, series->qz, i);
     }
     for (int i = 0; i < rows; ++i)
         for (int j = 0; j < identities; ++j)
@@ -1023,12 +1061,12 @@ bool WaterHistoryInit(const TsmHost* host, const WaterHistoryConfig* config)
     g_config = *config;
     g_host = host; // saves are linked even when the lane is off
     if (!config->enabled) return true;
-    if (!host || !host->readablePtr || !host->baseDir || !config->recipeEntrySize ||
+    if (!host || !host->baseDir || !config->recipeEntrySize ||
         config->recipeEntrySize > 0x100 || !config->processingRateOffset ||
         !config->demolishedOffset) { g_config.enabled = 0; return false; }
     g_nativeWater = g_nativeUsageWater = NULL;
     memset(&g_context, 0, sizeof(g_context));
-    memset(g_series, 0, sizeof(g_series));
+    ResetSeries();
     memset(g_published, 0, sizeof(g_published));
     memset(g_rows, 0, sizeof(g_rows));
     memset(g_identityEvents, 0, sizeof(g_identityEvents));
@@ -1037,7 +1075,9 @@ bool WaterHistoryInit(const TsmHost* host, const WaterHistoryConfig* config)
     memset(&g_reporter, 0, sizeof(g_reporter));
     g_reporter.archive.file = INVALID_HANDLE_VALUE;
     InterlockedExchange(&g_open, 0);
-    g_trackedCount = g_publishedCount = g_unidentified = g_overflowLogged = 0;
+    g_tracked.clear();
+    g_publishedIndex.clear();
+    g_publishedCount = g_unidentified = g_overflowLogged = 0;
     g_nextLogicalId = 1;
     g_activeLoadState = 0;
     g_activeFolder[0] = g_activeEpoch[0] = 0;
@@ -1067,7 +1107,7 @@ void WaterHistoryBeginDispatch(const WaterDispatchContext* context)
     if (context->loadState != g_activeLoadState || strcmp(g_activeEpoch, context->epoch) != 0)
     {
         CloseAll(true);
-        memset(g_series, 0, sizeof(g_series));
+        ResetSeries();
         InterlockedExchange(&g_ready, 0);
         g_nextLogicalId = 1;
         g_incompleteOrdinal = -1;
@@ -1119,13 +1159,9 @@ void WaterHistoryObserveBuildingTypeChange(void* building, int primaryType)
 {
     if (!g_open || primaryType == WATER_TREATMENT_TYPE_97 || primaryType == WATER_TREATMENT_TYPE_98)
         return;
-    for (int i = 0; i < g_trackedCount; ++i)
-        if (g_tracked[i] == building)
-        {
-            Series* series = FindByAddress(building);
-            if (series) Retire(series);
-            return;
-        }
+    if (g_tracked.find(building) < 0) return;
+    Series* series = FindByAddress(building);
+    if (series) Retire(series);
 }
 
 void WaterHistoryRecordUnread(void* building, int primaryType)
@@ -1218,9 +1254,9 @@ bool WaterHistoryCopyBuildingForPointer(void* building, WaterRenderBuilding* out
     {
         LONG before = InterlockedCompareExchange(&g_publishSequence, 0, 0);
         if (before & 1) { YieldProcessor(); continue; }
-        bool found = false;
-        for (int i = 0; i < g_publishedCount && i < WATER_HISTORY_MAX_BUILDINGS && !found; ++i)
-            if (g_published[i].building == building) { *out = g_published[i]; found = true; }
+        int i = g_publishedIndex.find(building);
+        bool found = i >= 0 && i < g_publishedCount && g_published[i].building == building;
+        if (found) *out = g_published[i];
         MemoryBarrier();
         if (before == InterlockedCompareExchange(&g_publishSequence, 0, 0)) return found;
     }

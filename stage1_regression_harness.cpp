@@ -40,9 +40,8 @@ void Check(const char* name, bool ok)
 
 // Like the loader's, which calls zero bytes at a non-null address readable: an empty
 // queue keeps its allocation.
-const void* g_unreadable; // one address the scenario has made unreadable
 int Readable(const void* pointer, size_t)
-{ return pointer && pointer != g_unreadable ? 1 : 0; }
+{ return pointer ? 1 : 0; }
 long Filter(const char*, void*) { return EXCEPTION_EXECUTE_HANDLER; }
 void Log(const char* format, ...)
 {
@@ -225,12 +224,13 @@ Context MakeContext(long long load, const char* folder, const char* epoch, int o
 struct StorageLane
 {
     static const char* Name() { return "storage"; }
-    static bool Init()
+    static bool Init(unsigned registry = 0)
     {
         StorageHistoryConfig config = {};
         config.enabled = 1;
         config.exeBase = g_exeBase;
         config.resourceStride = 0x380;
+        config.resourceVectorRva = registry;
         config.buildingTypeDescOffset = 0x318;
         config.typeDescTypeOffset = 0x368;
         config.buildingDefinitionOffset = 0x4;
@@ -261,7 +261,7 @@ struct StorageLane
 struct StationLane
 {
     static const char* Name() { return "station"; }
-    static bool Init(bool flow = false)
+    static bool Init(bool flow = false, bool docked = false)
     {
         StationHistoryConfig config = {};
         config.enabled = 1;
@@ -280,7 +280,14 @@ struct StationLane
         config.personWorkerFlagOffset = 0x748;
         config.personTripMetricOffset = 0x90;
         config.personTripRefineOffset = 0xA8;
-        config.flowEnabled = config.servedFlowEnabled = flow ? 1 : 0;
+        config.flowEnabled = flow || docked;
+        config.servedFlowEnabled = flow;
+        config.adjustedWorkersEnabled = config.busFillEnabled = flow;
+        config.dockedVehicleOffset = 0xBB0;
+        config.vehicleStationBackptrOffset = 0xC80;
+        config.vehiclePhaseOffset = 0x594;
+        config.vehicleLoadBeginOffset = 0x4A8;
+        config.vehicleLoadEndOffset = 0x4B0;
         return StationHistoryInit(H, &config);
     }
     static void Tick(long long load, const char* folder, const char* epoch, int ordinal,
@@ -317,7 +324,7 @@ struct Mine
 struct MineLane
 {
     static const char* Name() { return "mine"; }
-    static bool Init()
+    static bool Init(unsigned stockEvery = 0, unsigned registry = 0)
     {
         MineHistoryConfig config = {};
         config.enabled = 1;
@@ -335,6 +342,14 @@ struct MineLane
         config.productionRecipesOffset = 0x8C8;
         config.recipeEntrySize = 0x10;
         config.exeBase = g_exeBase;
+        config.stockCanaryEveryTicks = stockEvery;
+        config.resourceVectorRva = registry;
+        config.resourceStride = 0x380;
+        config.storageVectorOffset = 0x970;
+        config.storageRecordStride = sizeof(Record);
+        config.storageCapacityOffset = 0x8C;
+        config.storageEntryStride = sizeof(Entry);
+        config.storageRecordCap = 16;
         return MineHistoryInit(H, &config);
     }
     static void Tick(long long load, const char* folder, const char* epoch, int ordinal,
@@ -990,7 +1005,7 @@ void TransactionFrameOverflow()
           HeatHistoryHealthFailed(&health));
 
     // The factory row of a day with a missed tick must claim no accepted total at all.
-    memset(g_m1Buckets, 0, sizeof(g_m1Buckets));
+    M1ResetBuckets();
     LONG64 savedLoad = g_m1ActiveLoadState;
     g_m1ActiveLoadState = 2;
     FactorySample mill = {};
@@ -1021,8 +1036,7 @@ void TransactionFrameOverflow()
                                         "unreadable_first", "foreign_thread" };
     for (int gap = 0; gap < 5; ++gap)
     {
-        memset(g_m1Buckets, 0, sizeof(g_m1Buckets));
-        g_m1AcceptedGapCount = 0;
+        M1ResetBuckets();
         mill.production[0].resourcePointer = g_goods[0];
         for (int tick = 0; tick < 3; ++tick)
         {
@@ -1061,9 +1075,8 @@ void TransactionFrameOverflow()
                      g_m1Buckets[0].ticks == (gap == 2 || gap == 3 ? 2 : 3) &&
                      g_m1Buckets[0].outputCount == 1);
     }
-    g_m1AcceptedGapCount = 0;
     g_m1ActiveLoadState = savedLoad;
-    memset(g_m1Buckets, 0, sizeof(g_m1Buckets));
+    M1ResetBuckets();
     InterlockedExchange(&g_transactionCaptureEnabled, 0);
 }
 
@@ -1385,7 +1398,7 @@ struct StationScene
     int busCount;
     int day;
 
-    void Begin(int count)
+    void Begin(int count, bool extras = false)
     {
         stop.Init(&g_stopType, 1, 50.0f);
         other.Init(&g_stopType, 2, 90.0f);
@@ -1415,6 +1428,9 @@ struct StationScene
         config.routeEndOffset = 0x688;
         config.routeIndexOffset = 0x698;
         config.reportEveryTicks = 1000000;
+        config.adjustedWorkersEnabled = config.busFillEnabled = extras;
+        config.personCommuteOffset = 0x70;
+        config.personRoleFlagOffset = 0x748;
         StationServedFlowInit(H, &config);
         static int scene;
         ++scene;
@@ -1598,9 +1614,9 @@ void ServedOrGaveUp()
     // A vehicle in the registry that cannot be read may have taken anybody.
     scene.Begin(2);
     scene.stop.SetQueue(20); scene.Step();
-    g_unreadable = &scene.buses[1].vehicle;
+    scene.registry[1] = (void*)1;
     scene.stop.SetQueue(12); scene.Step();
-    g_unreadable = NULL;
+    scene.registry[1] = &scene.buses[1].vehicle;
     Check("an_unreadable_vehicle_is_not_giving_up", FlowIs(scene.End(), 20, 0, 0));
     // So may one that was here a tick ago and is gone from the registry.
     scene.Begin(2);
@@ -1608,6 +1624,19 @@ void ServedOrGaveUp()
     *(void**)(g_exeBase + 0xA317F0) = scene.registry + 1;
     scene.stop.SetQueue(12); scene.Step();
     Check("a_vanished_vehicle_is_not_giving_up", FlowIs(scene.End(), 20, 0, 0));
+
+    // A freight engine is tracked through its passenger car. Detach the car:
+    // the engine is still in the registry and cannot have taken the eight.
+    scene.Begin(1, true);
+    static unsigned char freight[0x8658];
+    At<int>(freight, 0x8650) = 1;
+    At<void*>(&scene.buses[0].vehicle, 0x1748) = freight;
+    At<void*>(&scene.buses[1].vehicle, 0x398) = &scene.buses[0].vehicle;
+    *(void**)(g_exeBase + 0xA317F0) = scene.registry + 2;
+    scene.stop.SetQueue(20); scene.Step();
+    *(void**)(g_exeBase + 0xA317F0) = scene.registry + 1;
+    scene.stop.SetQueue(12); scene.Step();
+    Check("a_freight_single_after_detaching_has_not_vanished", FlowIs(scene.End(), 20, 0, 8));
 }
 
 // --- bug 8: identity tables ------------------------------------------------------------------------
@@ -2437,12 +2466,14 @@ void FactoryIds()
     int savedNext = g_nextLogicalId;
     memcpy(g_identities, context.identities, sizeof(g_identities));
     g_nextLogicalId = context.nextLogicalId;
+    RebuildFactoryIndex();
     FactorySample sample = {};
     sample.serializationIndex = 9; sample.quantizedX = 4000; sample.quantizedZ = 4000;
     bool matched = true, changed = false;
     AssignIdentity(&sample, FACTORY_TYPE, 1, &matched, &changed);
     memcpy(g_identities, saved, sizeof(saved));
     g_nextLogicalId = savedNext;
+    RebuildFactoryIndex();
     printf("  stale table: identities=%d next=%d assigned=F%04d\n", context.identityCount,
            context.nextLogicalId, sample.logicalId);
     Check("a_stale_factory_table_reissues_no_id", prepared && loaded &&
@@ -2456,6 +2487,7 @@ void FactoryIds()
     g_identities[0].generation = HISTORY_PERSISTENCE_MAX_GENERATION;
     g_identities[0].serializationIndex = 9;
     g_nextLogicalId = M1_MAX_LOGICAL_ID;
+    RebuildFactoryIndex();
     FactorySample lastOne = {}, oneTooMany = {};
     lastOne.serializationIndex = 9; lastOne.quantizedX = 4000;
     oneTooMany.serializationIndex = 10; oneTooMany.quantizedX = 5000;
@@ -2466,6 +2498,7 @@ void FactoryIds()
     ceiling.nextLogicalId = g_nextLogicalId;
     memcpy(g_identities, saved, sizeof(saved));
     g_nextLogicalId = savedNext;
+    RebuildFactoryIndex();
     Check("the_last_generation_and_id_can_be_read_back", lastOne.logicalId == M1_MAX_LOGICAL_ID &&
           oneTooMany.logicalId == -1 && M1PersistIdentities(&ceiling) &&
           M1LoadIdentities("Ceiling", &context) && context.identityCount == 2 &&
@@ -3679,8 +3712,40 @@ static int CountProbe(const void* p, size_t n)
            n <= info.RegionSize - ((ULONG_PTR)p - (ULONG_PTR)info.BaseAddress);
 }
 
+// Force a wrap-around collision chain, duplicate slot ordering and overlapping
+// ownership by several trackers. Erasing one owner must not hide the others.
+void IndexBudget()
+{
+    StatsHistoryIndex<4> index = {};
+    unsigned keys[4], n = 0;
+    for (unsigned i = 1; n < 4; ++i)
+        if (StatsIndex<4>::home(i) == StatsIndex<4>::mask) keys[n++] = i;
+    for (int i = 0; i < 4; ++i) index.putKey(keys[i], i);
+    index.eraseKey(keys[1], 1);
+    index.eraseKey(keys[0], 0);
+    index.putKey(keys[2], 1);
+    index.putKey(keys[2], 0);
+    bool valid = index.findKey(keys[1]) < 0 && index.findKey(keys[2]) == 0 &&
+                 index.next(0) == 1 && index.next(1) == 2 && index.findKey(keys[3]) == 3;
+    index.eraseKey(keys[2], 0);
+    Check("collision_and_duplicate_order", valid && index.findKey(keys[2]) == 1);
+    StatsTrackedIndex<4, STATS_TRACK_MINE> mine = {};
+    StatsTrackedIndex<4> office = {}, jobs = {};
+    mine.put(keys, 0);
+    mine.put(keys, 1);
+    office.put(keys, 2);
+    jobs.put(keys, 3);
+    office.erase(keys);
+    valid = g_statsTracked.find(keys) == (STATS_TRACK_MINE | STATS_TRACK_PANEL);
+    mine.clear();
+    valid = valid && g_statsTracked.find(keys) == STATS_TRACK_PANEL;
+    jobs.clear();
+    Check("tracked_addresses_release_last_owner", valid && g_statsTracked.find(keys) < 0);
+}
+
 void SampleBudget()
 {
+    IndexBudget();
     static Building mills[160];
     static void* list[160];
     static BYTE water[0x380] = "water", used[0x380] = "usagewater";
@@ -3703,6 +3768,8 @@ void SampleBudget()
     At<void*>(g_game, 0xC430) = used;
     StartWorlds();
     SaveFiles("SampleBudget", GENERIC_READ);
+    StatsElectricityProbeInit(H);
+    g_statsRuntimeFeatures.electricityProbe = 1;
     g_statsRuntimeFeatures.stock = g_statsRuntimeFeatures.acceptedFlow = 1;
     InterlockedExchange(&g_transactionCaptureEnabled, 1);
     At<void*>(g_game, g_buildingsBegin) = list;
@@ -3733,8 +3800,41 @@ void SampleBudget()
     Check("sampling_keeps_metrics", g_renderFactoryCount == 160 && first.stockComplete &&
           first.waterQualityPercent == 90 && first.inputStock[0] == 9 && first.acceptedProduction[0] == 1);
     Check("no_per_factory_queries", probes <= 32 * 32);
+    ClearLog();
+    LONG64 started = StatsPerfNow();
+    tick();
+    StatsPerfPublish(started, g_snapshotScratch.buildingCount);
+    StatsPerfRender(StatsPerfNow());
+    ReportPerformance();
+    Check("perf_window", Logged("stats PERF ticks=1 ") && Logged("buildings=160 vehicles=0 ") &&
+          Logged("renders=1 render_avg_us=") && !g_statsPerf.ticks && !g_statsPerf.renders);
     BYTE* denied = (BYTE*)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
     if (!denied) { Check("no_access_page", false); return; }
+    probes = 0;
+    void* const* buildings = NULL;
+    int count = 0;
+    long long ordinal = 0;
+    LONG owner = InterlockedExchange(&g_expectedThread, -1);
+    Check("other_threads_never_probe_the_live_world", !ReadLiveWorld(&buildings, &count, &ordinal) && !probes);
+    InterlockedExchange(&g_expectedThread, owner);
+    StatsElectricityProbeBeginFrame(1, 1);
+    StatsElectricityProbeObserve(denied, 1, 1, 1);
+    Building bad = {};
+    SetVector(&bad, 0x970, denied, denied + sizeof(Record));
+    StatsElectricityProbeObserve(&bad, 2, 1, 1);
+    Record power = {};
+    At<int>(&power, 0x90) = 9;
+    SetVector(&bad, 0x970, &power, &power + 1);
+    StatsElectricityProbeObserve(&bad, 3, 1, 1);
+    StatsElectricityProbeEndFrame();
+    StatsElectricityRawSample raw = {};
+    WaterPanelProbeConfig waterConfig = {1, g_buildingTypeDesc, g_typeDescType};
+    WaterPanelProbeInit(H, &waterConfig);
+    WaterPanelProbeObserve(denied);
+    WaterPanelProbeHealth waterHealth = {};
+    WaterPanelProbeGetHealth(&waterHealth);
+    Check("optional_probes_are_guarded", !probes && waterHealth.faults == 1 &&
+          StatsElectricityProbeCopy(&raw, 1, 1, 1) == 1 && raw.logicalId == 3);
     At<void*>(list[0], 0x10E8) = denied;
     SetVector(tanks, 0, denied, denied + sizeof(mixture));
     tick();
@@ -3780,7 +3880,9 @@ void SampleBudget()
     VirtualFree(denied, 0, MEM_RELEASE);
 }
 
-// Without a group, all scenarios except the isolated benchmark run.
+#include "sampler_faults_test.h"
+
+// Without a group, all scenarios except the isolated benchmark and fault injections run.
 bool Selected(int argc, char** argv, const char* group)
 {
     return argc < 3 || strcmp(argv[2], group) == 0;
@@ -3808,6 +3910,8 @@ int main(int argc, char** argv)
     g_testHost.configInt = ConfigInt;
     g_testHost.configString = ConfigString;
     TsmBind(&g_testHost);
+    // These fixtures call ObserveBuildings directly, bypassing h_BuildingDispatch.
+    InterlockedExchange(&g_expectedThread, (LONG)GetCurrentThreadId());
     StatsRenderInit(H, image, (void*)1, NULL);
     // As the plugin does whatever is switched on: saves are linked for these lanes even when off.
     WaterHistoryConfig noWater = {};
@@ -3849,6 +3953,7 @@ int main(int argc, char** argv)
     plant.Init(41, 10.0f);
 
     if (argc == 3 && Selected(argc, argv, "budget")) SampleBudget();
+    if (argc == 3 && Selected(argc, argv, "faults")) SampleFaults(house, stop, mine, plant, works);
     if (Selected(argc, argv, "sessions"))
     {
         MultiSession<StorageLane, StorageRenderBuilding>(&house.building);

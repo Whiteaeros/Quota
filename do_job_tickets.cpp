@@ -3,6 +3,7 @@
 
 // See do_job_tickets.h.
 #include "do_job_tickets.h"
+#include "stats_index.h"
 #include "panel_families.h"
 #include "stats_render.h"
 #include "tsm_abi.h"
@@ -17,9 +18,7 @@
 
 namespace
 {
-#define JOB_CELLS (JOB_VEHICLES * 2)
 #define JOB_STOP_LIMIT 64
-#define JOB_OFFICE_VEHICLES 1024
 #define JOB_GOOD_PREFIX "tons:"
 #define JOB_SEPARATOR '|'
 // Positions are kept as numbers from 0 up, the only ones an archive takes.
@@ -50,8 +49,8 @@ struct Pending
 
 struct Annex
 {
+    DoJobTicket tickets[JOB_TICKETS_PER_OFFICE]; // the published prefix
     int count, pendingCount;
-    DoJobTicket tickets[JOB_TICKETS_PER_OFFICE];
     Pending pending[2 * JOB_TICKETS_PER_OFFICE];
     // Bounded like the ticket list. Only the count needs this set of fingerprints;
     // totals, latest source and archive rows always use the full anchors.
@@ -70,7 +69,8 @@ struct Trip
     const void* vehicle;
     const void* office;
     Phase phase;
-    int seen;
+    int seen; // whether lastSeen is valid (dispatch zero is a real dispatch)
+    unsigned long long lastSeen;
     Place source, destination;
     const void* good;
     char goodName[JOB_GOOD_CAPACITY];
@@ -87,7 +87,9 @@ unsigned g_typeDescOffset, g_typeOffset;
 BuildingLane* g_lane;
 Trip* g_trips; // JOB_VEHICLES of them
 int g_tripCount;
-short g_cells[JOB_CELLS]; // open-addressed by vehicle; the slot plus one
+StatsIndex<JOB_VEHICLES> g_vehicles;
+int g_seenCount;
+unsigned long long g_dispatch;
 LaneDispatchContext g_context;
 long long g_tripLoad;     // whose vehicles these are
 volatile LONG g_following;
@@ -289,28 +291,21 @@ bool AnnexRow(void* annex, const HistoryPersistenceRow* row)
 // and after going back to an older save the trips of the one given up would stay.
 const LaneMetric kMetrics[] = { { "vehicles", STATS_UNIT_COUNT }, { "vehicles_out", STATS_UNIT_COUNT } };
 bool JobRow(const HistoryPersistenceRow* row);
+size_t TicketBytes(const void* annex)
+{
+    return (size_t)((const Annex*)annex)->count * sizeof(DoJobTicket);
+}
 const LaneSpec kSpec = {
     "job_tickets", "job_tickets", "J", "__job_tickets_lineage_", "JOBSLINE1\n", "JOBSOWN1\n", "JOBSID1",
-    LANE_MAX_BUILDINGS, 2, kMetrics, IsOffice, JobRow, 0, 0, sizeof(Annex), AnnexRow };
+    LANE_MAX_BUILDINGS, 2, kMetrics, IsOffice, JobRow, 0, 0, sizeof(Annex), AnnexRow, sizeof(Annex::tickets), TicketBytes };
 bool JobRow(const HistoryPersistenceRow* row) { return LaneRowIsValid(&kSpec, row) || AnnexRow(NULL, row); }
 
 // --- Vehicles -------------------------------------------------------------------------------------------
 
-unsigned Cell(const void* vehicle)
-{ return ((unsigned)(((ULONG_PTR)vehicle >> 4) * 2654435761u) >> 12) & (JOB_CELLS - 1); }
-
-void PutCell(int slot)
-{
-    unsigned cell = Cell(g_trips[slot].vehicle);
-    while (g_cells[cell]) cell = (cell + 1) & (JOB_CELLS - 1);
-    g_cells[cell] = (short)(slot + 1);
-}
-
 Trip* FindTrip(const void* vehicle)
 {
-    for (unsigned cell = Cell(vehicle); g_cells[cell]; cell = (cell + 1) & (JOB_CELLS - 1))
-        if (g_trips[g_cells[cell] - 1].vehicle == vehicle) return &g_trips[g_cells[cell] - 1];
-    return NULL;
+    int slot = g_vehicles.find(vehicle);
+    return slot >= 0 ? &g_trips[slot] : NULL;
 }
 
 Trip* AddVehicle(const void* vehicle, const void* office)
@@ -324,23 +319,29 @@ Trip* AddVehicle(const void* vehicle, const void* office)
     memset(trip, 0, sizeof(*trip));
     trip->vehicle = vehicle;
     trip->office = office;
-    PutCell(g_tripCount++);
+    g_vehicles.put(vehicle, g_tripCount++);
     return trip;
 }
 
 void ForgetVehicles(bool onlyUnseen)
 {
-    int kept = 0;
-    for (int i = 0; onlyUnseen && i < g_tripCount; ++i)
+    if (!onlyUnseen || !g_seenCount)
     {
-        if (!g_trips[i].seen) continue;
-        if (kept != i) g_trips[kept] = g_trips[i];
-        ++kept;
+        if (g_tripCount) g_vehicles.clear();
+        g_tripCount = 0;
+        return;
     }
-    if (kept == g_tripCount) return;
-    g_tripCount = kept;
-    memset(g_cells, 0, sizeof(g_cells));
-    for (int i = 0; i < kept; ++i) PutCell(i);
+    if (g_seenCount == g_tripCount) return;
+    // Trips are followed in game-list order, not slot order. Move one tail
+    // record per removal rather than compacting and reindexing the whole fleet.
+    for (int i = 0; i < g_tripCount; )
+    {
+        if (g_trips[i].seen && g_trips[i].lastSeen == g_dispatch) { ++i; continue; }
+        g_vehicles.erase(g_trips[i].vehicle);
+        if (i == --g_tripCount) break;
+        g_trips[i] = g_trips[g_tripCount];
+        g_vehicles.put(g_trips[i].vehicle, i);
+    }
 }
 
 bool ReadStops(const void* vehicle, const void* const** buildings, const unsigned char** stops, int* count)
@@ -448,10 +449,10 @@ void CountTrip(const Trip* trip, void* office)
 }
 
 // One vehicle on one tick. False when it cannot be read.
-bool Follow(Trip* trip, void* office, int type)
+__declspec(noinline) bool Follow(Trip* trip, void* office, int type, const PanelVehicle& observation, bool loadsKnown)
 {
     const void* vehicle = trip->vehicle;
-    if (At<const void*>(vehicle, PF_V_STANDS_IN) == office)
+    if (observation.home)
     {
         if (trip->phase == PHASE_OUT) CountTrip(trip, office);
         trip->phase = PHASE_HOME;
@@ -459,7 +460,8 @@ bool Follow(Trip* trip, void* office, int type)
     }
     if (trip->phase == PHASE_LOST) return true;
     PanelLoad load = {};
-    if (!PanelReadLoad(vehicle, type, &load)) return false;
+    if (loadsKnown) load = observation.load;
+    else if (!PanelReadLoad(vehicle, type, &load)) return false;
     const double amount = load.laden ? load.amount : 0.0;
     if (trip->phase == PHASE_HOME)
     {
@@ -495,6 +497,12 @@ bool Follow(Trip* trip, void* office, int type)
     return true;
 }
 
+__declspec(noinline) bool TryFollow(Trip* trip, void* office, int type, const PanelVehicle& observation, bool loadsKnown)
+{
+    __try { return Follow(trip, office, type, observation, loadsKnown); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 // Days that are over go to the reporter, as soon as it has room for them.
 void FlushDays(void* office)
 {
@@ -525,6 +533,7 @@ bool DoJobTicketsInit(const TsmHost* host, bool enabled, const PanelFamilyConfig
     if (enabled && !g_lane) g_lane = LaneCreate(host, &kSpec);
     if (enabled && !g_trips) g_trips = (Trip*)calloc(JOB_VEHICLES, sizeof(Trip));
     g_enabled = enabled && g_lane && g_trips;
+    PanelShareFleet(g_enabled);
     ForgetVehicles(false);
     if (enabled && !g_enabled && host && host->log) host->log("stats job_tickets FAILED initialization - they are off");
     return g_enabled;
@@ -538,7 +547,10 @@ void DoJobTicketsBeginDispatch(const LaneDispatchContext* context)
     const long long load = context->contextSettled ? context->loadState : 0;
     if (load && load != g_tripLoad) ForgetVehicles(false);
     if (load) g_tripLoad = load;
-    for (int i = 0; i < g_tripCount; ++i) g_trips[i].seen = 0;
+    // Most ticks see the whole fleet. Stamp those trips in place instead of
+    // visiting every record once to reset it and again to check for absences.
+    g_dispatch = g_tripCount ? g_dispatch + 1 : 0;
+    g_seenCount = 0;
     LaneBeginDispatch(g_lane, context);
     if (LaneOpen(g_lane)) InterlockedExchange64(&g_today, (long long)context->year * 365 + context->day);
 }
@@ -549,14 +561,11 @@ void DoJobTicketsObserve(void* building, void* typeDescriptor, int type)
     if (!IsOffice(type)) { LaneObserveOther(g_lane, building); return; }
     if (!LaneOpen(g_lane)) return;
     static LaneSample sample; // simulation thread only
-    static const void* vehicles[JOB_OFFICE_VEHICLES];
+    const PanelVehicle* vehicles = NULL;
+    bool loadsKnown = false;
     int count = 0, out = 0;
-    LaneOutcome outcome = PanelIdentify(building, typeDescriptor, type, &sample);
-    if (outcome == LANE_SAMPLED && !PanelOfficeVehicles(building, type, vehicles, JOB_OFFICE_VEHICLES, &count))
-        outcome = LANE_UNREADABLE;
-    for (int i = 0; outcome == LANE_SAMPLED && i < count; ++i)
-        __try { if (At<const void*>(vehicles[i], PF_V_STANDS_IN) != building) ++out; }
-        __except (EXCEPTION_EXECUTE_HANDLER) { outcome = LANE_UNREADABLE; }
+    LaneOutcome outcome = PanelTicketOffice(building, typeDescriptor, type, &sample, &vehicles,
+                                            &count, &out, &loadsKnown);
     if (outcome == LANE_SAMPLED)
     {
         sample.values[0] = { (double)count, 0.0, true };
@@ -567,12 +576,12 @@ void DoJobTicketsObserve(void* building, void* typeDescriptor, int type)
     FlushDays(building); // before a trip that ends now begins the new day of its ticket
     for (int i = 0; i < count; ++i)
     {
-        Trip* trip = FindTrip(vehicles[i]);
-        if (!trip && !(trip = AddVehicle(vehicles[i], building))) continue;
+        Trip* trip = FindTrip(vehicles[i].vehicle);
+        if (!trip && !(trip = AddVehicle(vehicles[i].vehicle, building))) continue;
         if (trip->office != building) { trip->office = building; trip->phase = PHASE_LOST; }
-        bool read = false;
-        __try { read = Follow(trip, building, type); }
-        __except (EXCEPTION_EXECUTE_HANDLER) { read = false; }
+        const bool read = TryFollow(trip, building, type, vehicles[i], loadsKnown);
+        if (!trip->seen || trip->lastSeen != g_dispatch) ++g_seenCount;
+        trip->lastSeen = g_dispatch;
         if (!read && trip->phase == PHASE_OUT) InterlockedIncrement64(&g_discarded);
         if (!read) trip->phase = PHASE_LOST;
         trip->seen = 1;
@@ -610,28 +619,17 @@ bool DoJobTicketsAssociateSave(const char* sourceFolder, const char* destination
 bool DoJobTicketsCopySnapshot(void* officeBuilding, DoJobTicketSnapshot* out)
 {
     if (!g_enabled || !officeBuilding || !out) return false;
-    // Whoever draws and whoever else asks may be different threads.
-    static SRWLOCK lock = SRWLOCK_INIT;
-    static Annex annex;
-    LaneAnnexOwner owner = {};
-    AcquireSRWLockExclusive(&lock);
-    const bool found = LaneCopyAnnex(g_lane, officeBuilding, &owner, &annex, sizeof(annex)) &&
-                       annex.count >= 0 && annex.count <= JOB_TICKETS_PER_OFFICE;
-    if (found)
-    {
-        memset(out, 0, sizeof(*out));
-        out->officeBuilding = officeBuilding;
-        out->loadState = owner.loadState;
-        out->logicalId = owner.logicalId;
-        out->generation = owner.generation;
-        out->officeType = owner.type;
-        memcpy(out->officeName, owner.definition, sizeof(out->officeName));
-        out->todayOrdinal = InterlockedCompareExchange64(&g_today, 0, 0);
-        out->ticketCount = annex.count;
-        memcpy(out->tickets, annex.tickets, (size_t)annex.count * sizeof(annex.tickets[0]));
-    }
-    ReleaseSRWLockExclusive(&lock);
-    return found;
+    LaneAnnexOwner owner;
+    if (!LaneCopyAnnex(g_lane, officeBuilding, &owner, out->tickets, sizeof(out->tickets))) return false;
+    out->officeBuilding = officeBuilding;
+    out->loadState = owner.loadState;
+    out->logicalId = owner.logicalId;
+    out->generation = owner.generation;
+    out->officeType = owner.type;
+    memcpy(out->officeName, owner.definition, sizeof(out->officeName));
+    out->todayOrdinal = InterlockedCompareExchange64(&g_today, 0, 0);
+    out->ticketCount = (int)(owner.bytes / sizeof(DoJobTicket));
+    return true;
 }
 
 int DoJobTicketsListActive(DoJobTicketSummary* out, int maxOut)

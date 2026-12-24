@@ -8,6 +8,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "history_reporter.h"
+#include "stats_sample_range.h"
+#include "stats_history_index.h"
 #include <errno.h>
 #include <float.h>
 #include <limits.h>
@@ -35,16 +37,6 @@ static const size_t kStationPersonReadSpan = 0x750;
 static const float kStationWorkerTripMetricMin = 0.5f;
 static const float kStationWorkerTripRefineMin = 0.0f;
 
-struct ResourceSample
-{
-    void* descriptor;
-    unsigned long long key;
-    int unitKind;
-    double quantity;
-    double capacity;
-    char name[STORAGE_RESOURCE_NAME_CAPACITY];
-};
-
 // Raw per-tick FLOW inputs sampled from a passenger station (and its docked
 // vehicle, if any). All reads are guarded; a bad read fails closed to "no
 // vehicle docked" and never invalidates the whole building sample.
@@ -71,21 +63,17 @@ struct BuildingSample
     int quantizedZ;
     unsigned long long signature;
     float completion;
-    int resourceCount;
     char definition[STORAGE_DEFINITION_CAPACITY];
-    ResourceSample resources[STORAGE_MAX_TOTAL_ENTRIES];
+    // Always the same four categories. Expand to named series only on close.
+    int waiting[STATION_CATEGORY_COUNT];
     FlowRaw flow;
 };
 
 struct BucketResource
 {
-    unsigned long long key;
-    int unitKind;
     double weightedQuantity;
-    double weightedCapacity;
     double presentWeight;
     unsigned presentIntervals;
-    char name[STORAGE_RESOURCE_NAME_CAPACITY];
 };
 
 struct Identity
@@ -119,7 +107,7 @@ struct Identity
     unsigned samples;
     unsigned invalidSamples;
     int resourceCount;
-    BucketResource resources[STORAGE_MAX_TOTAL_ENTRIES];
+    BucketResource resources[STATION_CATEGORY_COUNT];
 
     // Per-day FLOW accumulators (sums, reset with the bucket at midnight/seam).
     double flowAccum[STATION_FLOW_COUNT];
@@ -218,6 +206,12 @@ static int g_dispatchCount;
 static int g_overflowLogged;
 static BuildingSample g_dispatchSamples[STORAGE_MAX_SAMPLES];
 static Identity g_identities[STORAGE_MAX_BUILDINGS];
+// Sim thread only. Slots are appended until full and then reclaimed in place.
+static int g_identityCount;
+static StatsHistoryIndex<STORAGE_MAX_BUILDINGS> g_byPosition;
+static StatsHistoryIndex<STORAGE_MAX_BUILDINGS,
+    StatsTrackedIndex<STORAGE_MAX_BUILDINGS, STATS_TRACK_STATION>> g_byBuilding;
+static bool g_noReclaim; // within EndDispatch: newly claimed samples are all operational
 // Yesterday's row of a station that still had people unaccounted for at midnight, by
 // identity slot. It is pushed once they are, which takes a fraction of a second.
 static ClosedRow g_heldDays[STORAGE_MAX_BUILDINGS];
@@ -247,6 +241,10 @@ static StorageRenderSnapshot g_render;
 static volatile LONG g_liveSequence;
 static int g_liveCount;
 static LiveAssociation g_live[STORAGE_MAX_BUILDINGS];
+// Published inside g_liveSequence / g_renderSequence respectively. The render
+// list is cleared on each new load, so (id, generation) identifies a slot.
+static StatsIndex<STORAGE_MAX_BUILDINGS> g_liveIndex;
+static StatsIndex<STORAGE_MAX_BUILDINGS> g_renderIndex;
 static ContextRequest g_contextRequest;
 static IdentitySeed g_identitySeed;
 static long long g_nextContextRequest;
@@ -292,10 +290,8 @@ static_assert(STORAGE_MAX_TOTAL_ENTRIES == 128, "storage total-entry bound chang
 static_assert(STORAGE_RING_CAPACITY == 1024 && (STORAGE_RING_CAPACITY & (STORAGE_RING_CAPACITY - 1)) == 0,
               "storage ring must be a 1024-slot power of two");
 static_assert(STORAGE_LINE_CAPACITY == 65536, "storage line contract changed");
-static_assert(sizeof(ResourceSample) == 104, "storage sample entry layout changed");
 static_assert(sizeof(FlowRaw) == 32, "station flow-raw layout changed");
-static_assert(sizeof(BuildingSample) == 13656, "storage building sample layout changed");
-static_assert(sizeof(BucketResource) == 112, "storage bucket entry layout changed");
+static_assert(sizeof(BuildingSample) == 360, "station building sample layout changed");
 static_assert(sizeof(ClosedResource) == 104, "storage closed entry layout changed");
 static_assert(sizeof(StorageRenderResource) == 80, "render descriptor layout changed");
 static_assert(sizeof(StorageRenderValue) == 24, "render value layout changed");
@@ -340,11 +336,6 @@ static bool DivideFinite(double numerator, double denominator, double* result)
     return true;
 }
 
-static bool Readable(const void* pointer, size_t size)
-{
-    return pointer && g_host && g_host->readablePtr && g_host->readablePtr(pointer, size) != 0;
-}
-
 static bool CopyFixed(const char* source, char* destination, size_t capacity)
 {
     if (!source || !destination || capacity == 0) return false;
@@ -368,7 +359,7 @@ static bool SafeComponent(const char* text, size_t capacity)
 
 static bool ReadInlineName(const unsigned char* source, char* out, size_t capacity)
 {
-    if (!source || !out || capacity < 2 || !Readable(source, capacity)) return false;
+    if (!source || !out || capacity < 2 || !StatsSampleRange(source, capacity)) return false;
     const unsigned char* end = (const unsigned char*)memchr(source, 0, capacity);
     if (!end || end == source || (size_t)(end - source) >= capacity) return false;
     size_t length = (size_t)(end - source);
@@ -447,9 +438,11 @@ static bool Quantize(float value, int* out)
 // our first reading: the Person+0x748 flag marks a *passenger* (not a worker),
 // and the residual/trip-metric case is the *worker* side. Tourists and students
 // were both correct and are left untouched.
-static int ClassifyWaitingPerson(unsigned char* person)
+// Keep actual game loads in non-inlined callees of the SEH wrappers. Clang
+// can otherwise move a plain load outside the protected instruction range.
+static __declspec(noinline) int ClassifyWaitingPerson(unsigned char* person)
 {
-    if (!person || !Readable(person, kStationPersonReadSpan)) return -1;
+    if (!person || !StatsSampleRange(person, kStationPersonReadSpan)) return -1;
     if (*(int*)(person + g_config.personTouristOffset) != 0) return STATION_CAT_TOURISTS;
     if (*(void**)(person + g_config.personStudentOffset) != NULL) return STATION_CAT_STUDENTS;
     if (*(int*)(person + g_config.personWorkerFlagOffset) != 0) return STATION_CAT_PASSENGERS;
@@ -462,24 +455,34 @@ static int ClassifyWaitingPerson(unsigned char* person)
     return STATION_CAT_WORKERS;
 }
 
+static __declspec(noinline) int ProbePerson(unsigned char* person)
+{
+    __try { return ClassifyWaitingPerson(person); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+
 // Read and classify the station's primary waiting-person vector (building+0xBC0
 // .. +0xBC8, std::vector<Person*>, 8-byte elements). Returns false when the
 // vector bounds are malformed or a person record cannot be read (the caller
 // then marks the sample incomplete rather than latching the collector off). An
 // empty station is a valid, complete zero sample. lenient==true skips unreadable
 // persons instead of failing, for the diagnostic probe.
-static bool ScanWaiting(unsigned char* building, int counts[STATION_CATEGORY_COUNT],
-                        int* total, int* overCap, bool lenient)
+static __declspec(noinline) bool ScanWaitingRaw(unsigned char* building, int* counts,
+                                               int* total, int* overCap, bool lenient, FlowRaw* flow)
 {
     counts[0] = counts[1] = counts[2] = counts[3] = 0;
     if (total) *total = 0;
     if (overCap) *overCap = 0;
     unsigned char* vector = building + g_config.waitingVectorOffset;
-    if (!Readable(vector, sizeof(void*) * 2)) return false;
+    if (!StatsSampleRange(vector, sizeof(void*) * 2)) return false;
     unsigned char* begin = *(unsigned char**)vector;
     unsigned char* end = *(unsigned char**)(vector + sizeof(void*));
     ULONG_PTR a = (ULONG_PTR)begin, b = (ULONG_PTR)end;
-    if (!begin && !end) return true; // empty waiting list, complete zero sample
+    if (!begin && !end)
+    {
+        if (flow) flow->valid = 1; // empty waiting list, complete zero sample
+        return true;
+    }
     if (!begin || !end || b < a || ((b - a) % sizeof(void*)) != 0 ||
         (a & (sizeof(void*) - 1)) != 0) return false;
     ULONG_PTR elements = (b - a) / sizeof(void*);
@@ -490,11 +493,14 @@ static bool ScanWaiting(unsigned char* building, int counts[STATION_CATEGORY_COU
         if (overCap) *overCap = 1;
     }
     if (total) *total = scanned;
-    if (!Readable(begin, (size_t)scanned * sizeof(void*))) return false;
+    // Stock is known even if reading a person below fails. Never discard a
+    // valid queue change just because its category breakdown is missing.
+    if (flow) { flow->q = scanned; flow->valid = 1; }
+    if (!StatsSampleRange(begin, (size_t)scanned * sizeof(void*))) return false;
     for (int i = 0; i < scanned; ++i)
     {
         unsigned char* person = *(unsigned char**)(begin + (size_t)i * sizeof(void*));
-        int category = ClassifyWaitingPerson(person);
+        int category = lenient ? ProbePerson(person) : ClassifyWaitingPerson(person);
         if (category < 0)
         {
             if (lenient) continue; // diagnostic: skip torn/bad person, keep counting
@@ -505,58 +511,35 @@ static bool ScanWaiting(unsigned char* building, int counts[STATION_CATEGORY_COU
     return true;
 }
 
-// Sample the raw per-tick FLOW inputs for one passenger station. Every read is
-// guarded; failures fail closed. q (the waiting-vector element count) is read
-// independently of ClassifyWaitingPerson so a torn person never blanks the flow
-// signal. The docked-vehicle chain (Building+0xBB0 -> Vehicle) is UNVALIDATED
-// static recon: if 0xBB0 is wrong the back-pointer check (Vehicle+0xC80 ==
-// building) fails and we simply treat the station as having no vehicle docked.
-static void ReadFlow(unsigned char* building, FlowRaw* flow)
+static __declspec(noinline) bool ScanWaiting(unsigned char* building, int* counts,
+                                            int* total, int* overCap, bool lenient, FlowRaw* flow)
 {
-    flow->valid = 0;
-    flow->q = 0;
-    flow->docked = 0;
-    flow->backptrOk = 0;
-    flow->phase = -1;
-    flow->load = 0;
-    flow->vehicle = NULL;
-    if (!g_config.flowEnabled) return;
+    __try { return ScanWaitingRaw(building, counts, total, overCap, lenient, flow); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 
-    // q = waiting-vector element count (the same STOCK read as the waiting series).
-    unsigned char* vector = building + g_config.waitingVectorOffset;
-    if (!Readable(vector, sizeof(void*) * 2)) return;
-    unsigned char* begin = *(unsigned char**)vector;
-    unsigned char* end = *(unsigned char**)(vector + sizeof(void*));
-    ULONG_PTR a = (ULONG_PTR)begin, b = (ULONG_PTR)end;
-    if (begin || end)
-    {
-        if (!begin || !end || b < a || ((b - a) % sizeof(void*)) != 0 ||
-            (a & (sizeof(void*) - 1)) != 0) return;
-        ULONG_PTR elements = (b - a) / sizeof(void*);
-        if (elements > (ULONG_PTR)STATION_MAX_PERSONS) elements = STATION_MAX_PERSONS;
-        flow->q = (int)elements;
-    }
-    flow->valid = 1; // q is a valid sample (0 for an empty platform)
-
-    if (!g_config.dockedVehicleOffset) return;
+// The legacy dock pointer is unvalidated. Read it only when the vehicle
+// collector doesn't own this series, and don't let it spoil the queue sample.
+static __declspec(noinline) void ReadDockedRaw(unsigned char* building, FlowRaw* flow)
+{
     unsigned char* slot = building + g_config.dockedVehicleOffset;
 
-    if (!Readable(slot, sizeof(void*))) return;
+    if (!StatsSampleRange(slot, sizeof(void*))) return;
     unsigned char* vehicle = *(unsigned char**)slot;
     if (!vehicle) return; // no vehicle docked
     // Dock validation: the vehicle's station back-pointer must equal this building.
     unsigned char* backptr = vehicle + g_config.vehicleStationBackptrOffset;
-    if (!Readable(backptr, sizeof(void*)) || *(unsigned char**)backptr != building)
+    if (!StatsSampleRange(backptr, sizeof(void*)) || *(unsigned char**)backptr != building)
         return; // back-pointer mismatch -> treat as NO vehicle docked (fail closed)
     flow->backptrOk = 1;
     flow->docked = 1;
     flow->vehicle = vehicle;
     unsigned char* phasePtr = vehicle + g_config.vehiclePhaseOffset;
-    if (Readable(phasePtr, sizeof(int))) flow->phase = *(int*)phasePtr;
+    if (StatsSampleRange(phasePtr, sizeof(int))) flow->phase = *(int*)phasePtr;
     // Onboard passenger count = (Vehicle+0x4B0 - Vehicle+0x4A8)/8.
     unsigned char* loadBegin = vehicle + g_config.vehicleLoadBeginOffset;
     unsigned char* loadEnd = vehicle + g_config.vehicleLoadEndOffset;
-    if (Readable(loadBegin, sizeof(void*)) && Readable(loadEnd, sizeof(void*)))
+    if (StatsSampleRange(loadBegin, sizeof(void*)) && StatsSampleRange(loadEnd, sizeof(void*)))
     {
         ULONG_PTR lb = *(ULONG_PTR*)loadBegin, le = *(ULONG_PTR*)loadEnd;
         if (le >= lb && ((le - lb) % sizeof(void*)) == 0)
@@ -568,36 +551,46 @@ static void ReadFlow(unsigned char* building, FlowRaw* flow)
     }
 }
 
-static bool ReadSample(void* buildingPointer, void* typeDescriptorPointer, BuildingSample* sample)
+static __declspec(noinline) void ReadDocked(unsigned char* building, FlowRaw* flow)
+{
+    __try { ReadDockedRaw(building, flow); }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        flow->docked = flow->backptrOk = flow->load = 0;
+        flow->vehicle = NULL;
+        flow->phase = -1;
+    }
+}
+
+static __declspec(noinline) bool ReadSampleRaw(void* buildingPointer, void* typeDescriptorPointer,
+                                              BuildingSample* sample)
 {
     memset(sample, 0, sizeof(*sample));
     unsigned char* building = (unsigned char*)buildingPointer;
     unsigned char* typeDesc = (unsigned char*)typeDescriptorPointer;
     sample->building = buildingPointer;
     if (!building || !typeDesc ||
-        !Readable(building + g_config.buildingTypeDescOffset, sizeof(void*)) ||
+        !StatsSampleRange(building + g_config.buildingTypeDescOffset, sizeof(void*)) ||
         *(void**)(building + g_config.buildingTypeDescOffset) != typeDesc ||
-        !Readable(typeDesc + g_config.typeDescTypeOffset, sizeof(int)) ||
+        !StatsSampleRange(typeDesc + g_config.typeDescTypeOffset, sizeof(int)) ||
         *(int*)(typeDesc + g_config.typeDescTypeOffset) != 1 ||
-        !Readable(building + g_config.serializationIndexOffset, sizeof(int)) ||
-        !Readable(building + g_config.positionXOffset, sizeof(float)) ||
-        !Readable(building + g_config.positionZOffset, sizeof(float)) ||
-        !Readable(building + g_config.completionOffset, sizeof(float)) ||
-        !Readable(building + g_config.demolishedOffset, sizeof(unsigned char))) return false;
+        !StatsSampleRange(building + g_config.serializationIndexOffset, sizeof(int)) ||
+        !StatsSampleRange(building + g_config.positionXOffset, sizeof(float)) ||
+        !StatsSampleRange(building + g_config.positionZOffset, sizeof(float)) ||
+        !StatsSampleRange(building + g_config.completionOffset, sizeof(float)) ||
+        !StatsSampleRange(building + g_config.demolishedOffset, sizeof(unsigned char))) return false;
 
     float x = *(float*)(building + g_config.positionXOffset);
     float z = *(float*)(building + g_config.positionZOffset);
     sample->completion = *(float*)(building + g_config.completionOffset);
     int demolished = *(unsigned char*)(building + g_config.demolishedOffset) != 0;
     if (!_finite(x) || !_finite(z) || !_finite(sample->completion)) return false;
-    char serialized[STORAGE_DEFINITION_CAPACITY];
     unsigned char* serializedSource = building + g_config.buildingDefinitionOffset;
     if (!ReadInlineName(typeDesc + g_config.typeDescNameOffset, sample->definition,
                         sizeof(sample->definition)) ||
-        !Readable(serializedSource, sizeof(serialized)) ||
+        !StatsSampleRange(serializedSource, sizeof(sample->definition)) ||
         (serializedSource[0] &&
-         (!ReadInlineName(serializedSource, serialized, sizeof(serialized)) ||
-          strcmp(sample->definition, serialized) != 0))) return false;
+         memcmp(serializedSource, sample->definition, strlen(sample->definition) + 1) != 0)) return false;
     sample->serializationIndex = *(int*)(building + g_config.serializationIndexOffset);
     if (!Quantize(x, &sample->quantizedX) || !Quantize(z, &sample->quantizedZ)) return false;
     sample->signature = StorageSignature(sample->definition);
@@ -606,28 +599,20 @@ static bool ReadSample(void* buildingPointer, void* typeDescriptorPointer, Build
     sample->validIdentity = 1;
     if (!sample->operational) { sample->scanComplete = 1; return true; }
 
-    // Sample the raw per-tick flow inputs (guarded; independent of the waiting
-    // classification below so a torn person never blanks the flow signal).
-    ReadFlow(building, &sample->flow);
-
-    // Sample the four waiting categories from the primary person vector. On a
-    // bad read leave scanComplete = 0 (counted invalid) but return true so the
-    // collector keeps running; a single torn person never latches it off.
-    int counts[STATION_CATEGORY_COUNT] = { 0, 0, 0, 0 };
-    if (!ScanWaiting(building, counts, NULL, NULL, false)) return true;
-    // Emit all four series every sample (even at zero) so every lane renders.
-    for (int category = 0; category < STATION_CATEGORY_COUNT; ++category)
+    FlowRaw* flow = g_config.flowEnabled ? &sample->flow : NULL;
+    sample->scanComplete = ScanWaiting(building, sample->waiting, NULL, NULL, false, flow);
+    if (flow && flow->valid && !g_config.servedFlowEnabled && g_config.dockedVehicleOffset)
     {
-        ResourceSample* value = &sample->resources[sample->resourceCount++];
-        strcpy_s(value->name, sizeof(value->name), kStationCategoryNames[category]);
-        value->unitKind = STORAGE_UNIT_COUNT;
-        value->descriptor = NULL;
-        value->key = NameKey(value->name);
-        value->quantity = (double)counts[category];
-        value->capacity = 0.0;
+        flow->phase = -1;
+        ReadDocked(building, flow);
     }
-    sample->scanComplete = 1;
     return true;
+}
+
+static __declspec(noinline) bool ReadSample(void* building, void* typeDesc, BuildingSample* sample)
+{
+    __try { return ReadSampleRaw(building, typeDesc, sample); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 static int Ordinal(int year, int day, long long* ordinal)
@@ -823,13 +808,12 @@ static void CloseBucket(Identity* identity, int forcePartial, bool midnight = fa
     {
         BucketResource* source = &identity->resources[i];
         ClosedResource* destination = &row.resources[i];
-        destination->key = source->key;
-        destination->unitKind = source->unitKind;
+        destination->key = NameKey(kStationCategoryNames[i]);
+        destination->unitKind = STORAGE_UNIT_COUNT;
         destination->presentWeight = source->presentWeight;
-        CopyFixed(source->name, destination->name, sizeof(destination->name));
+        CopyFixed(kStationCategoryNames[i], destination->name, sizeof(destination->name));
         if (source->presentWeight > 0.0 &&
-            (!DivideFinite(source->weightedQuantity, source->presentWeight, &destination->quantity) ||
-             !DivideFinite(source->weightedCapacity, source->presentWeight, &destination->capacity)))
+            !DivideFinite(source->weightedQuantity, source->presentWeight, &destination->quantity))
         { complete = false; resourceMathOk = false; }
         if (source->presentIntervals != identity->eligibleIntervals)
         { complete = false; resourceIntervalsOk = false; }
@@ -953,7 +937,7 @@ static void CloseBucket(Identity* identity, int forcePartial, bool midnight = fa
 
 static void OpenBuckets(int year, int day, int partial)
 {
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = 0; i < g_identityCount; ++i)
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || !identity->operational) continue;
@@ -969,7 +953,7 @@ static void PrepareDate(int year, int day)
     long long nextOrdinal = 0;
     if (!Ordinal(year, day, &nextOrdinal))
     {
-        for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+        for (int i = 0; i < g_identityCount; ++i)
             if (g_identities[i].bucketOpen) g_identities[i].partial = 1;
         g_pendingCalendarGap = 1;
         return;
@@ -986,14 +970,14 @@ static void PrepareDate(int year, int day)
     Ordinal(g_year, g_day, &currentOrdinal);
     if (nextOrdinal < currentOrdinal)
     {
-        for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+        for (int i = 0; i < g_identityCount; ++i)
             if (g_identities[i].bucketOpen) g_identities[i].partial = 1;
         g_pendingCalendarGap = 1;
         return;
     }
     if (nextOrdinal == currentOrdinal) return;
     int gap = nextOrdinal != currentOrdinal + 1 || g_pendingCalendarGap;
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = 0; i < g_identityCount; ++i)
     {
         CloseBucket(&g_identities[i], gap, !gap);
         // A calendar gap (skipped/backward days) is a discontinuity: drop flow
@@ -1014,7 +998,7 @@ static void PrepareDate(int year, int day)
 static Identity* ReclaimableIdentity(void)
 {
     Identity* oldest = NULL;
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = 0; i < g_identityCount; ++i)
     {
         Identity* identity = &g_identities[i];
         // Everything read from the table, or kept across a reload, starts this count at
@@ -1028,6 +1012,23 @@ static Identity* ReclaimableIdentity(void)
     return oldest;
 }
 
+static void ClearIdentities(void)
+{
+    g_byBuilding.clear();
+    g_byPosition.clear();
+    g_identityCount = 0;
+    memset(g_identities, 0, sizeof(g_identities));
+}
+
+static void BindBuilding(Identity* identity, void* building)
+{
+    if (identity->building == building) return;
+    int slot = (int)(identity - g_identities);
+    g_byBuilding.erase(identity->building, slot);
+    identity->building = building;
+    g_byBuilding.put(building, slot);
+}
+
 // The identity `sample` belongs to. With `claim`, an unknown building is given a
 // free or reclaimed slot; NULL then means this one building goes untracked.
 static Identity* FindIdentity(const BuildingSample* sample, bool claim, int* replacedLogicalId)
@@ -1035,45 +1036,39 @@ static Identity* FindIdentity(const BuildingSample* sample, bool claim, int* rep
     if (replacedLogicalId) *replacedLogicalId = 0;
     Identity* exact = NULL;
     Identity* structural = NULL;
-    Identity* pointerMatch = NULL;
-    Identity* freeSlot = NULL;
     int exactCount = 0;
     int structuralCount = 0;
-    int pointerCount = 0;
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = g_byPosition.findPosition(sample->quantizedX, sample->quantizedZ);
+         i >= 0; i = g_byPosition.next(i))
     {
         Identity* identity = &g_identities[i];
-        if (!identity->used) { if (!freeSlot) freeSlot = identity; continue; }
-        if (identity->building == sample->building)
-        {
-            pointerMatch = identity;
-            ++pointerCount;
-        }
-        if (identity->serializationIndex == sample->serializationIndex &&
-            identity->quantizedX == sample->quantizedX && identity->quantizedZ == sample->quantizedZ &&
-            identity->signature == sample->signature)
+        if (identity->quantizedX != sample->quantizedX || identity->quantizedZ != sample->quantizedZ ||
+            identity->signature != sample->signature) continue;
+        structural = identity;
+        ++structuralCount;
+        if (identity->serializationIndex == sample->serializationIndex)
         {
             exact = identity;
             ++exactCount;
-        }
-        if (identity->quantizedX == sample->quantizedX &&
-            identity->quantizedZ == sample->quantizedZ && identity->signature == sample->signature)
-        {
-            structural = identity;
-            ++structuralCount;
         }
     }
     if (exactCount == 1) return exact;
     if (exactCount > 1 || structuralCount > 1) return NULL;
     if (structuralCount == 1) return structural;
-    if (pointerCount == 1) return pointerMatch;
-    if (pointerCount > 1) return NULL;
+    int match = g_byBuilding.find(sample->building);
+    if (match >= 0) return g_byBuilding.next(match) < 0 ? &g_identities[match] : NULL;
     if (!claim || g_nextLogicalId <= 0 ||
         g_nextLogicalId > HISTORY_PERSISTENCE_MAX_LOGICAL_ID) return NULL;
-    if (!freeSlot)
+    Identity* freeSlot;
+    if (g_identityCount < STORAGE_MAX_BUILDINGS) freeSlot = &g_identities[g_identityCount++];
+    else
     {
+        if (g_noReclaim) return NULL;
         freeSlot = ReclaimableIdentity();
-        if (!freeSlot) return NULL;
+        if (!freeSlot) { g_noReclaim = true; return NULL; }
+        BindBuilding(freeSlot, NULL);
+        g_byPosition.erasePosition(freeSlot->quantizedX, freeSlot->quantizedZ,
+                                   (int)(freeSlot - g_identities));
         if (replacedLogicalId) *replacedLogicalId = freeSlot->logicalId;
         CloseBucket(freeSlot, 1);
         memset(freeSlot, 0, sizeof(*freeSlot));
@@ -1082,6 +1077,9 @@ static Identity* FindIdentity(const BuildingSample* sample, bool claim, int* rep
     freeSlot->logicalId = g_nextLogicalId++;
     freeSlot->generation = 1;
     freeSlot->lifecycle = -1;
+    freeSlot->quantizedX = sample->quantizedX;
+    freeSlot->quantizedZ = sample->quantizedZ;
+    g_byPosition.putPosition(sample->quantizedX, sample->quantizedZ, (int)(freeSlot - g_identities));
     return freeSlot;
 }
 
@@ -1089,11 +1087,13 @@ static void PublishLiveAssociations(void)
 {
     InterlockedIncrement(&g_liveSequence);
     g_liveCount = 0;
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    g_liveIndex.clear();
+    for (int i = 0; i < g_identityCount; ++i)
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || !identity->operational || !identity->building ||
             identity->lastSeenTick != g_dispatch.observationTick) continue;
+        if (g_liveIndex.find(identity->building) < 0) g_liveIndex.put(identity->building, g_liveCount);
         LiveAssociation* association = &g_live[g_liveCount++];
         association->building = identity->building;
         association->loadState = g_activeLoadState;
@@ -1133,7 +1133,7 @@ static void AdoptIdentitySeed(void)
         if (_stricmp(g_identityFolder, seed.folder) != 0)
         {
             // The same slot, but another republic was saved over it since.
-            memset(g_identities, 0, sizeof(g_identities));
+            ClearIdentities();
             g_nextLogicalId = 1;
             CopyFixed(seed.folder, g_identityFolder, sizeof(g_identityFolder));
         }
@@ -1147,11 +1147,11 @@ static void AdoptIdentitySeed(void)
                     source->quantizedZ == seed.identities[j].quantizedZ &&
                     source->signature == seed.identities[j].signature) duplicate = 1;
             if (duplicate) continue;
-            for (int j = 0; j < STORAGE_MAX_BUILDINGS; ++j)
+            for (int j = 0; j < g_identityCount; ++j)
                 if (g_identities[j].used && g_identities[j].logicalId == source->logicalId &&
                     g_identities[j].generation < source->generation)
                     g_identities[j].generation = source->generation;
-            for (int j = 0; j < STORAGE_MAX_BUILDINGS; ++j)
+            for (int j = 0; j < g_identityCount; ++j)
                 if (g_identities[j].used &&
                     (g_identities[j].logicalId == source->logicalId ||
                      (g_identities[j].serializationIndex == source->serializationIndex &&
@@ -1159,10 +1159,9 @@ static void AdoptIdentitySeed(void)
                       g_identities[j].quantizedZ == source->quantizedZ &&
                       g_identities[j].signature == source->signature))) duplicate = 1;
             if (duplicate) continue;
-            Identity* destination = NULL;
-            for (int j = 0; j < STORAGE_MAX_BUILDINGS; ++j)
-                if (!g_identities[j].used) { destination = &g_identities[j]; break; }
-            if (!destination) break;
+            if (g_identityCount == STORAGE_MAX_BUILDINGS) break;
+            g_byPosition.putPosition(source->quantizedX, source->quantizedZ, g_identityCount);
+            Identity* destination = &g_identities[g_identityCount++];
             destination->used = 1;
             destination->logicalId = source->logicalId;
             destination->generation = source->generation;
@@ -1178,7 +1177,7 @@ static void AdoptIdentitySeed(void)
         // Reloading the same save keeps the identities already in memory. Announce any
         // the table does not have, or has at an older generation: their event was still
         // in flight when the last context closed, or the table was lost since.
-        for (int j = 0; j < STORAGE_MAX_BUILDINGS; ++j)
+        for (int j = 0; j < g_identityCount; ++j)
         {
             if (!g_identities[j].used || !g_identities[j].signature) continue;
             bool known = false;
@@ -1215,6 +1214,12 @@ static void UpdateIdentity(Identity* identity, const BuildingSample* sample,
         ++identity->generation;
         ResetFlowPrev(identity); // generation/replacement seam: no cross-seam delta
     }
+    if (identity->quantizedX != sample->quantizedX || identity->quantizedZ != sample->quantizedZ)
+    {
+        int slot = (int)(identity - g_identities);
+        g_byPosition.erasePosition(identity->quantizedX, identity->quantizedZ, slot);
+        g_byPosition.putPosition(sample->quantizedX, sample->quantizedZ, slot);
+    }
     identity->serializationIndex = sample->serializationIndex;
     identity->quantizedX = sample->quantizedX;
     identity->quantizedZ = sample->quantizedZ;
@@ -1223,8 +1228,8 @@ static void UpdateIdentity(Identity* identity, const BuildingSample* sample,
     identity->operational = sample->operational;
     identity->lastSeenTick = g_dispatch.observationTick;
     identity->missedScans = 0;
-    identity->building = sample->building;
-    CopyFixed(sample->definition, identity->definition, sizeof(identity->definition));
+    BindBuilding(identity, sample->building);
+    if (persistenceChanged) CopyFixed(sample->definition, identity->definition, sizeof(identity->definition));
     if (identity->operational && g_dateValid && !identity->bucketOpen)
     {
         identity->bucketOpen = 1;
@@ -1233,20 +1238,6 @@ static void UpdateIdentity(Identity* identity, const BuildingSample* sample,
         identity->partial = 1;
     }
     if (persistenceChanged) PushIdentityEvent(identity, replacedLogicalId);
-}
-
-static BucketResource* BucketValue(Identity* identity, const ResourceSample* value)
-{
-    for (int i = 0; i < identity->resourceCount; ++i)
-        if (identity->resources[i].key == value->key &&
-            strcmp(identity->resources[i].name, value->name) == 0 &&
-            identity->resources[i].unitKind == value->unitKind) return &identity->resources[i];
-    if (identity->resourceCount >= STORAGE_MAX_TOTAL_ENTRIES) return NULL;
-    BucketResource* result = &identity->resources[identity->resourceCount++];
-    result->key = value->key;
-    result->unitKind = value->unitKind;
-    CopyFixed(value->name, result->name, sizeof(result->name));
-    return result;
 }
 
 static void AddInterval(Identity* identity, const BuildingSample* sample, double weight)
@@ -1273,19 +1264,12 @@ static void AddInterval(Identity* identity, const BuildingSample* sample, double
         return;
     }
     ++identity->completeIntervals;
-    for (int i = 0; i < sample->resourceCount; ++i)
+    identity->resourceCount = STATION_CATEGORY_COUNT;
+    for (int i = 0; i < STATION_CATEGORY_COUNT; ++i)
     {
-        BucketResource* target = BucketValue(identity, &sample->resources[i]);
-        if (!target)
-        {
-            ++identity->invalidSamples;
-            InterlockedIncrement64(&g_invalidSamples);
-            return;
-        }
-        if (!AddProduct(target->weightedQuantity, sample->resources[i].quantity, weight,
+        BucketResource* target = &identity->resources[i];
+        if (!AddProduct(target->weightedQuantity, sample->waiting[i], weight,
                         &target->weightedQuantity) ||
-            !AddProduct(target->weightedCapacity, sample->resources[i].capacity, weight,
-                        &target->weightedCapacity) ||
             !AddFinite(target->presentWeight, weight, &target->presentWeight))
         {
             ++identity->invalidSamples;
@@ -1468,17 +1452,30 @@ static void ClearRender(void)
 {
     g_render.loadState = 0;
     g_render.buildingCount = 0;
+    g_renderIndex.clear();
     g_render.invalidSamples = g_render.overflows = 0;
     g_render.droppedRows = g_render.ioErrors = 0;
     g_render.archiveHealthy = 0;
 }
 
+static unsigned long long RenderKey(int logicalId, int generation)
+{
+    return ((unsigned long long)(unsigned)logicalId << 32) | (unsigned)generation;
+}
+
+static StorageRenderBuilding* FindRenderBuilding(long long loadState, int logicalId, int generation)
+{
+    int slot = g_renderIndex.findKey(RenderKey(logicalId, generation));
+    if (slot < 0 || slot >= STORAGE_MAX_BUILDINGS || slot >= g_render.buildingCount) return NULL;
+    StorageRenderBuilding* candidate = g_render.buildings[slot];
+    return candidate && candidate->loadState == loadState && candidate->logicalId == logicalId &&
+        candidate->generation == generation ? candidate : NULL;
+}
+
 static StorageRenderBuilding* RenderBuilding(const ClosedRow* row)
 {
-    for (int i = 0; i < g_render.buildingCount; ++i)
-        if (g_render.buildings[i]->loadState == row->loadState &&
-            g_render.buildings[i]->logicalId == row->logicalId &&
-            g_render.buildings[i]->generation == row->generation) return g_render.buildings[i];
+    StorageRenderBuilding* existing = FindRenderBuilding(row->loadState, row->logicalId, row->generation);
+    if (existing) return existing;
     int slot = g_render.buildingCount;
     if (slot >= STORAGE_MAX_BUILDINGS)
     {
@@ -1498,6 +1495,9 @@ static StorageRenderBuilding* RenderBuilding(const ClosedRow* row)
         InterlockedIncrement64(&g_overflows);
         return NULL;
     }
+    if (slot < g_render.buildingCount)
+        g_renderIndex.eraseKey(RenderKey(building->logicalId, building->generation));
+    g_renderIndex.putKey(RenderKey(row->logicalId, row->generation), slot);
     memset(building, 0, sizeof(*building));
     if (slot == g_render.buildingCount) ++g_render.buildingCount;
     building->loadState = row->loadState;
@@ -1902,7 +1902,7 @@ bool StationHistoryInit(const TsmHost* host, const StationHistoryConfig* config)
     g_config = *config;
     g_enabled = config->enabled != 0;
     if (!g_enabled) return true;
-    if (!host || !host->readablePtr || !host->baseDir || !config->waitingVectorOffset) return false;
+    if (!host || !host->baseDir || !config->waitingVectorOffset) return false;
     g_host = host;
     StationHistoryReset();
     return true;
@@ -1912,7 +1912,7 @@ void StationHistoryReset(void)
 {
     if (!g_enabled) return;
     memset(g_dispatchSamples, 0, sizeof(g_dispatchSamples));
-    memset(g_identities, 0, sizeof(g_identities));
+    ClearIdentities();
     memset(g_ring, 0, sizeof(g_ring));
     memset(g_identityEvents, 0, sizeof(g_identityEvents));
     ClearRender();
@@ -1943,6 +1943,7 @@ void StationHistoryReset(void)
     g_renderSequence = 0;
     g_liveSequence = 0;
     g_liveCount = 0;
+    g_liveIndex.clear();
     g_nextContextRequest = 0;
     g_adoptedIdentityRequest = 0;
     g_identityReady = 0;
@@ -1961,21 +1962,21 @@ void StationHistoryBeginDispatch(const StationDispatchContext* context)
     g_dispatch = *context;
     if (g_activeLoadState != context->loadState)
     {
-        for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i) CloseBucket(&g_identities[i], 1);
+        for (int i = 0; i < g_identityCount; ++i) CloseBucket(&g_identities[i], 1);
         bool sameFolder = g_activeFolder[0] && strcmp(g_activeFolder, context->folder) == 0;
         if (!sameFolder)
         {
-            memset(g_identities, 0, sizeof(g_identities));
+            ClearIdentities();
             g_nextLogicalId = 1;
         }
         else
         {
-            for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+            for (int i = 0; i < g_identityCount; ++i)
                 if (g_identities[i].used)
                 {
                     g_identities[i].lifecycle = -1;
                     g_identities[i].operational = 0;
-                    g_identities[i].building = NULL;
+                    BindBuilding(&g_identities[i], NULL);
                     g_identities[i].missedScans = 0;
                     ResetFlowPrev(&g_identities[i]); // load-state seam
                 }
@@ -1991,12 +1992,13 @@ void StationHistoryBeginDispatch(const StationDispatchContext* context)
         g_pendingCalendarGap = 0;
         InterlockedIncrement(&g_liveSequence);
         g_liveCount = 0;
+        g_liveIndex.clear();
         memset(g_live, 0, sizeof(g_live));
         MemoryBarrier();
         InterlockedIncrement(&g_liveSequence);
         PublishContextRequest(context->folder, context->loadState, context->year, context->day);
     }
-    AdoptIdentitySeed();
+    if (!g_identityReady) AdoptIdentitySeed();
     PrepareDate(context->year, context->day);
     g_dispatchOpen = g_identityReady;
 }
@@ -2014,7 +2016,7 @@ void StationHistoryObserveBuilding(void* building, void* guardedTypeDescriptor, 
     {
         InterlockedIncrement64(&g_invalidSamples);
         // It cannot be read, but it is still there.
-        for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+        for (int i = g_byBuilding.find(building); i >= 0; i = g_byBuilding.next(i))
             if (g_identities[i].used && g_identities[i].building == building)
                 g_identities[i].lastSeenTick = g_dispatch.observationTick;
         return;
@@ -2044,17 +2046,16 @@ void StationHistoryObserveBuilding(void* building, void* guardedTypeDescriptor, 
 void StationHistoryObserveBuildingTypeChange(void* building, int primaryType)
 {
     if (!g_enabled || !g_dispatchOpen || primaryType == 1 || !building) return;
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    int slot = g_byBuilding.find(building);
+    if (slot >= 0)
     {
-        Identity* identity = &g_identities[i];
-        if (!identity->used || identity->building != building) continue;
+        Identity* identity = &g_identities[slot];
         CloseBucket(identity, 1);
         ++identity->generation;
         ResetFlowPrev(identity); // type change is a seam
         identity->operational = 0;
         identity->lifecycle = -1;
-        identity->building = NULL;
-        break;
+        BindBuilding(identity, NULL);
     }
 }
 
@@ -2065,7 +2066,8 @@ void StationHistoryEndDispatch(void)
     bool validDate = g_dateValid && g_year == g_dispatch.year && g_day == g_dispatch.day;
     bool paused = _finite(g_dispatch.elapsedWeight) && g_dispatch.elapsedWeight == 0.0;
     bool validWeight = _finite(g_dispatch.elapsedWeight) && g_dispatch.elapsedWeight > 0.0;
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i) g_identities[i].sample = NULL;
+    g_noReclaim = false;
+    for (int i = 0; i < g_identityCount; ++i) g_identities[i].sample = NULL;
     for (int i = 0; i < g_dispatchCount; ++i)
     {
         BuildingSample* sample = &g_dispatchSamples[i];
@@ -2078,7 +2080,7 @@ void StationHistoryEndDispatch(void)
     }
     // An aborted walk is evidence of nothing.
     if (paused || validWeight)
-        for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+        for (int i = 0; i < g_identityCount; ++i)
         {
             Identity* identity = &g_identities[i];
             if (identity->used && identity->lastSeenTick != g_dispatch.observationTick &&
@@ -2089,7 +2091,7 @@ void StationHistoryEndDispatch(void)
         PublishLiveAssociations();
         return;
     }
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = 0; i < g_identityCount; ++i)
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || !identity->operational || !identity->bucketOpen) continue;
@@ -2110,7 +2112,7 @@ void StationHistoryEndDispatch(void)
             ResetFlowPrev(identity);
             identity->operational = 0;
             identity->lifecycle = -1;
-            identity->building = NULL;
+            BindBuilding(identity, NULL);
             continue;
         }
         AccumulateFlow(identity, found);
@@ -2135,7 +2137,7 @@ int StationHistoryAddServedFlow(void* stationBuilding, int served, int alight)
     if (served < 0) served = 0;
     if (alight < 0) alight = 0;
     if (!served && !alight) return 0;
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = g_byBuilding.find(stationBuilding); i >= 0; i = g_byBuilding.next(i))
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || !identity->operational || !identity->bucketOpen ||
@@ -2151,7 +2153,7 @@ int StationHistoryAddServedFlow(void* stationBuilding, int served, int alight)
 void StationHistoryBoardingsUnknown(void* stationBuilding, int atMost)
 {
     if (!g_enabled || !g_config.servedFlowEnabled || !stationBuilding || atMost <= 0) return;
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = g_byBuilding.find(stationBuilding); i >= 0; i = g_byBuilding.next(i))
         if (g_identities[i].used && g_identities[i].operational &&
             g_identities[i].building == stationBuilding)
         {
@@ -2169,7 +2171,7 @@ long long StationHistoryUnexplainedLosses(void)
 void StationHistorySettleFlow(int boardingsComplete)
 {
     if (!g_enabled || !g_config.flowEnabled || !g_config.servedFlowEnabled) return;
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = 0; i < g_identityCount; ++i)
         if (g_identities[i].used && g_identities[i].operational && g_identities[i].bucketOpen)
             SettleFlowTick(&g_identities[i], boardingsComplete != 0);
 }
@@ -2184,7 +2186,7 @@ int StationHistoryAddAdjustedWorkers(void* stationBuilding, double adjusted, dou
     if (!_finite(adjusted) || !_finite(samples) || samples <= 0.0) return 0;
     if (adjusted < 0.0) adjusted = 0.0;
     if (!_finite(travelWeighted) || travelWeighted < 0.0) travelWeighted = 0.0;
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = g_byBuilding.find(stationBuilding); i >= 0; i = g_byBuilding.next(i))
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || !identity->operational || !identity->bucketOpen ||
@@ -2203,7 +2205,7 @@ int StationHistoryQueryAdjusted(void* stationBuilding, double* adjustedTodayOut,
                                 double* adjSamplesOut, double* avgP70TodayOut)
 {
     if (!g_enabled || !stationBuilding) return 0;
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = g_byBuilding.find(stationBuilding); i >= 0; i = g_byBuilding.next(i))
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || identity->building != stationBuilding) continue;
@@ -2224,7 +2226,7 @@ int StationHistoryAddBusFill(void* stationBuilding, double loadFactor)
     if (!_finite(loadFactor)) return 0;
     if (loadFactor < 0.0) loadFactor = 0.0;
     if (loadFactor > 1.0) loadFactor = 1.0; // count >100% as full
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = g_byBuilding.find(stationBuilding); i >= 0; i = g_byBuilding.next(i))
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || !identity->operational || !identity->bucketOpen ||
@@ -2240,7 +2242,7 @@ int StationHistoryAddBusFill(void* stationBuilding, double loadFactor)
 int StationHistoryQueryBusFill(void* stationBuilding, double* avgFillOut, double* fillSamplesOut)
 {
     if (!g_enabled || !stationBuilding) return 0;
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = g_byBuilding.find(stationBuilding); i >= 0; i = g_byBuilding.next(i))
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || identity->building != stationBuilding) continue;
@@ -2260,7 +2262,7 @@ int StationHistoryAddCarriedThrough(void* stationBuilding, double carried, doubl
     if (!g_enabled || !g_config.carriedThroughEnabled || !stationBuilding) return 0;
     if (!_finite(carried) || !_finite(visits) || visits <= 0.0) return 0;
     if (carried < 0.0) carried = 0.0;   // caller already clamps; belt-and-braces
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = g_byBuilding.find(stationBuilding); i >= 0; i = g_byBuilding.next(i))
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || !identity->operational || !identity->bucketOpen ||
@@ -2277,7 +2279,7 @@ int StationHistoryQueryCarried(void* stationBuilding, double* carriedTodayOut,
                                double* carriedVisitsOut)
 {
     if (!g_enabled || !stationBuilding) return 0;
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = g_byBuilding.find(stationBuilding); i >= 0; i = g_byBuilding.next(i))
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || identity->building != stationBuilding) continue;
@@ -2293,7 +2295,7 @@ int StationHistoryQueryServedFlow(void* stationBuilding, char* nameOut, int name
                                   int* serialOut, double* servedTodayOut, double* alightTodayOut)
 {
     if (!g_enabled || !stationBuilding) return 0;
-    for (int i = 0; i < STORAGE_MAX_BUILDINGS; ++i)
+    for (int i = g_byBuilding.find(stationBuilding); i >= 0; i = g_byBuilding.next(i))
     {
         Identity* identity = &g_identities[i];
         if (!identity->used || identity->building != stationBuilding) continue;
@@ -2341,11 +2343,8 @@ int StationHistoryCopyRecent(int index, StationRecentBuilding* out)
     {
         LONG before = InterlockedCompareExchange(&g_renderSequence, 0, 0);
         if (before & 1) { YieldProcessor(); continue; }
-        const StorageRenderBuilding* source = NULL;
-        for (int i = 0; i < g_render.buildingCount && i < STORAGE_MAX_BUILDINGS && !source; ++i)
-            if (g_render.buildings[i] && g_render.buildings[i]->loadState == association.loadState &&
-                g_render.buildings[i]->logicalId == association.logicalId &&
-                g_render.buildings[i]->generation == association.generation) source = g_render.buildings[i];
+        const StorageRenderBuilding* source = FindRenderBuilding(
+            association.loadState, association.logicalId, association.generation);
         if (source)
         {
             // Read while it may be written: every count is held to its bounds first.
@@ -2402,9 +2401,12 @@ bool StationHistoryCopyBuildingForPointer(void* building, StorageRenderBuilding*
     {
         LONG before = InterlockedCompareExchange(&g_liveSequence, 0, 0);
         if (before & 1) continue;
-        int count = g_liveCount;
-        for (int i = 0; i < count; ++i)
-            if (g_live[i].building == building) { association = g_live[i]; associated = true; break; }
+        int slot = g_liveIndex.find(building);
+        if (slot >= 0 && slot < STORAGE_MAX_BUILDINGS && slot < g_liveCount)
+        {
+            association = g_live[slot];
+            associated = association.building == building;
+        }
         MemoryBarrier();
         LONG after = InterlockedCompareExchange(&g_liveSequence, 0, 0);
         if (before != after || (after & 1)) associated = false;
@@ -2414,20 +2416,16 @@ bool StationHistoryCopyBuildingForPointer(void* building, StorageRenderBuilding*
     {
         LONG before = InterlockedCompareExchange(&g_renderSequence, 0, 0);
         if (before & 1) continue;
-        bool found = false;
-        for (int i = 0; i < g_render.buildingCount; ++i)
-            if (g_render.buildings[i]->loadState == association.loadState &&
-                g_render.buildings[i]->logicalId == association.logicalId &&
-                g_render.buildings[i]->generation == association.generation)
-            {
-                memcpy(out, g_render.buildings[i], sizeof(*out));
-                out->building = building;
-                found = true;
-                break;
-            }
+        const StorageRenderBuilding* source = FindRenderBuilding(
+            association.loadState, association.logicalId, association.generation);
+        if (source)
+        {
+            memcpy(out, source, sizeof(*out));
+            out->building = building;
+        }
         MemoryBarrier();
         LONG after = InterlockedCompareExchange(&g_renderSequence, 0, 0);
-            if (before == after && !(after & 1)) return found;
+        if (before == after && !(after & 1)) return source != NULL;
     }
     return false;
 }
@@ -2437,8 +2435,8 @@ bool StationHistoryProbeCounts(void* buildingPointer, int* total,
 {
     if (!g_enabled || !buildingPointer || !total || !counts) return false;
     // Lenient live classification for validation: skips unreadable persons so a
-    // torn record does not blank the diagnostic. Caller wraps this in __try.
-    return ScanWaiting((unsigned char*)buildingPointer, counts, total, overCap, true);
+    // torn record does not blank the diagnostic.
+    return ScanWaiting((unsigned char*)buildingPointer, counts, total, overCap, true, NULL);
 }
 
 void StationHistoryGetDayHealth(StorageDayHealth* out)

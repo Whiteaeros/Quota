@@ -3,6 +3,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "stats_sample_range.h"
 #include <float.h>
 #include <intrin.h>
 #include <math.h>
@@ -72,21 +73,21 @@ static bool FiniteNonnegative(float value)
     return _finite(value) && value >= 0.0f;
 }
 
-static bool CaptureEndpointUnsafe(void* buildingPointer,
+static __declspec(noinline) bool CaptureEndpointUnsafe(void* buildingPointer,
                                   StatsElectricityCalibrationEndpoint* endpoint)
 {
     if (!g_host || !buildingPointer || !endpoint) return false;
     BYTE* building = (BYTE*)buildingPointer;
-    if (!g_host->readablePtr(building + STORAGE_BEGIN_OFFSET, sizeof(BYTE*) * 3) ||
-        !g_host->readablePtr(building + TYPE_DESCRIPTOR_OFFSET, sizeof(BYTE*)) ||
-        !g_host->readablePtr(building + g_productionFactor, sizeof(float)) ||
-        !g_host->readablePtr(building + g_workersBegin, sizeof(BYTE*)) ||
-        !g_host->readablePtr(building + g_workersEnd, sizeof(BYTE*)) ||
-        !g_host->readablePtr(building + OFFERED_SNAPSHOT_OFFSET, sizeof(float)))
+    if (!StatsSampleRange(building + STORAGE_BEGIN_OFFSET, sizeof(BYTE*) * 3) ||
+        !StatsSampleRange(building + TYPE_DESCRIPTOR_OFFSET, sizeof(BYTE*)) ||
+        !StatsSampleRange(building + g_productionFactor, sizeof(float)) ||
+        !StatsSampleRange(building + g_workersBegin, sizeof(BYTE*)) ||
+        !StatsSampleRange(building + g_workersEnd, sizeof(BYTE*)) ||
+        !StatsSampleRange(building + OFFERED_SNAPSHOT_OFFSET, sizeof(float)))
         return false;
 
     BYTE* typeDescriptor = *(BYTE**)(building + TYPE_DESCRIPTOR_OFFSET);
-    if (!typeDescriptor || !g_host->readablePtr(typeDescriptor + g_workersNeeded, sizeof(int)))
+    if (!typeDescriptor || !StatsSampleRange(typeDescriptor + g_workersNeeded, sizeof(int)))
         return false;
     BYTE** workersBegin = *(BYTE***)(building + g_workersBegin);
     BYTE** workersEnd = *(BYTE***)(building + g_workersEnd);
@@ -106,7 +107,7 @@ static bool CaptureEndpointUnsafe(void* buildingPointer,
     if ((!begin && (end || capacity)) || a > b || b > c ||
         ((b - a) % STORAGE_RECORD_STRIDE) != 0 ||
         (b - a) / STORAGE_RECORD_STRIDE > STORAGE_RECORD_LIMIT ||
-        (b > a && !g_host->readablePtr(begin, (size_t)(b - a))))
+        (b > a && !StatsSampleRange(begin, (size_t)(b - a))))
         return false;
 
     BYTE* matchedRecord = NULL;
@@ -121,13 +122,13 @@ static bool CaptureEndpointUnsafe(void* buildingPointer,
         matchedRecord = record;
         matchedIndex = index;
     }
-    if (matches != 1 || !g_host->readablePtr(matchedRecord, STORAGE_RECORD_STRIDE))
+    if (matches != 1 || !StatsSampleRange(matchedRecord, STORAGE_RECORD_STRIDE))
         return false;
 
     BYTE* entries = *(BYTE**)matchedRecord;
     BYTE* entriesEnd = *(BYTE**)(matchedRecord + sizeof(BYTE*));
     if (!entries || !entriesEnd || entriesEnd < entries ||
-        (size_t)(entriesEnd - entries) < 0x10 || !g_host->readablePtr(entries, 0x10))
+        (size_t)(entriesEnd - entries) < 0x10 || !StatsSampleRange(entries, 0x10))
         return false;
 
     float available = *(float*)(entries + 8);
@@ -160,7 +161,7 @@ static bool CaptureEndpointUnsafe(void* buildingPointer,
     return endpoint->workersNeeded >= 0;
 }
 
-static bool CaptureEndpoint(void* buildingPointer,
+static __declspec(noinline) bool CaptureEndpoint(void* buildingPointer,
                             StatsElectricityCalibrationEndpoint* endpoint)
 {
     __try { return CaptureEndpointUnsafe(buildingPointer, endpoint); }
@@ -174,18 +175,25 @@ static void MarkInvalid(void)
     InterlockedIncrement64(&g_gapGeneration);
 }
 
+static __declspec(noinline) bool MatchesTimerStep(const volatile float* step, float amount)
+{
+    return StatsSampleRange((const void*)step, sizeof(float)) && *step == amount;
+}
+
+static __declspec(noinline) bool ExpectedAmount(float amount)
+{
+    __try { return MatchesTimerStep((const float*)(g_host->exeBase + g_timerStepRva), amount); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 static float h_PowerTime(void* timer, float amount, bool flag1, bool flag2)
 {
     float result = g_powerTime(timer, amount, flag1, flag2);
     if (!g_enabled || !g_dispatchActive ||
         GetCurrentThreadId() != g_dispatchThread || g_activeUtilityCount <= 0)
         return result;
-    float expectedAmount = 0.0f;
-    bool expectedCall = g_host && timer == g_host->exeBase + g_timerObjectRva &&
-        !flag1 && !flag2 &&
-        g_host->readablePtr(g_host->exeBase + g_timerStepRva, sizeof(float));
-    if (expectedCall) expectedAmount = *(float*)(g_host->exeBase + g_timerStepRva);
-    if (expectedCall && amount == expectedAmount)
+    if (g_host && timer == g_host->exeBase + g_timerObjectRva &&
+        !flag1 && !flag2 && ExpectedAmount(amount))
     {
         StatsElectricityCalibrationOpen* open = g_activeUtility[g_activeUtilityCount - 1];
         if (!_finite(result) || result < 0.0f)

@@ -11,6 +11,8 @@
 
 #include "tsm_abi.h"
 #include "stats_render.h"
+#include "stats_perf.h"
+#include "stats_sample_range.h"
 #include "storage_history.h"
 #include "storage_render.h"
 
@@ -46,11 +48,6 @@ static bool RejectStorageHook(LONG bit, const char* reason)
     if ((InterlockedOr(&g_rejectMask, bit) & bit) == 0 && g_host && g_host->log)
         g_host->log("stats STORAGE_SHARED hook_reject=%s", reason);
     return false;
-}
-
-static bool Readable(const void* pointer, size_t size)
-{
-    return pointer && g_host && g_host->readablePtr(pointer, size) != 0;
 }
 
 static bool FixedString(const char* text, size_t capacity)
@@ -114,21 +111,32 @@ static bool ValidateSnapshot(const StorageRenderBuilding* building)
     return true;
 }
 
-static bool BuildAndDraw(void* game, unsigned char* window, float* newBottom)
+// Keep the game loads in the callee of the local SEH guard. A window or
+// building that went away is not a fault in the renderer.
+static __declspec(noinline) bool ReadPanelSubject(unsigned char* window, unsigned char*& building, float& bottom)
 {
-    if (!Readable(window + W_HIDDEN, 1) || *(unsigned char*)(window + W_HIDDEN) != 0 ||
-        !Readable(window + W_BUILDING, sizeof(void*)) ||
-        !Readable(window + W_BOTTOM, sizeof(float)))
+    if (!StatsSampleRange(window, W_BOTTOM + sizeof(float)) || window[W_HIDDEN])
         return RejectStorageHook(0x001, "window_subject_or_bottom");
-    unsigned char* building = *(unsigned char**)(window + W_BUILDING);
-    if (!building || !Readable(building + B_TYPEDESC, sizeof(void*)))
+    building = *(unsigned char**)(window + W_BUILDING);
+    if (!StatsSampleRange(building, B_TYPEDESC + sizeof(void*)))
         return RejectStorageHook(0x002, "building_or_typedesc");
     unsigned char* typeDesc = *(unsigned char**)(building + B_TYPEDESC);
-    if (!typeDesc || !Readable(typeDesc + T_BUILDING_TYPE, sizeof(int)) ||
-        !Readable(typeDesc + T_BUILDING_SUBTYPE, sizeof(int)) ||
+    if (!StatsSampleRange(typeDesc, T_BUILDING_SUBTYPE + sizeof(int)) ||
         *(int*)(typeDesc + T_BUILDING_TYPE) != STORAGE_TYPE ||
         *(int*)(typeDesc + T_BUILDING_SUBTYPE) == VEHICLE_STORAGE)
         return RejectStorageHook(0x004, "type_or_subtype");
+    bottom = *(float*)(window + W_BOTTOM);
+    return true;
+}
+
+static __declspec(noinline) bool PanelSubject(unsigned char* window, unsigned char*& building, float& bottom)
+{
+    __try { return ReadPanelSubject(window, building, bottom); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool BuildAndDraw(void* game, unsigned char* window, unsigned char* building, float* newBottom)
+{
     bool found = StorageHistoryCopyBuildingForPointer(building, &g_buildingScratch);
     if (found && !ValidateSnapshot(&g_buildingScratch))
         return RejectStorageHook(0x008, "snapshot_validation");
@@ -136,6 +144,30 @@ static bool BuildAndDraw(void* game, unsigned char* window, float* newBottom)
         found ? &g_buildingScratch : NULL,
         InterlockedCompareExchange(&g_interactionConfigured, 0, 0) ? 1 : 0, newBottom);
     return drawn ? true : RejectStorageHook(0x010, "shared_draw_returned_false");
+}
+
+// Keep the first load and the final write in the SEH-protected call, not in
+// the hook's own frame where an optimizer can move a load before __try.
+static __declspec(noinline) void DrawPanel(void* game, void* window)
+{
+    LONG threadId = (LONG)GetCurrentThreadId();
+    float newBottom = 0.0f;
+    unsigned char* bytes = (unsigned char*)window;
+    unsigned char* building;
+    float originalBottom;
+    if (!PanelSubject(bytes, building, originalBottom)) return;
+    if (BuildAndDraw(game, bytes, building, &newBottom) &&
+        _finite(originalBottom) &&
+        _finite(newBottom) && newBottom > originalBottom &&
+        newBottom - originalBottom <= 1200.0f)
+    {
+        InterlockedIncrement64(&g_panelsDrawn);
+        if (InterlockedCompareExchange(&g_panelLogged, 1, 0) == 0)
+            g_host->log("stats storage shared chart active thread=%ld", threadId);
+        *(volatile float*)(bytes + W_BOTTOM) = newBottom;
+    }
+    else
+        RejectStorageHook(0x040, "post_draw_bottom_validation");
 }
 
 static void StoragePanelHook(void* game, void* window)
@@ -157,32 +189,15 @@ static void StoragePanelHook(void* game, void* window)
         RejectStorageHook(0x020, "shared_render_thread_owner");
         return;
     }
-    LONG threadId = (LONG)GetCurrentThreadId();
-    __try
-    {
-        float newBottom = 0.0f;
-        unsigned char* bytes = (unsigned char*)window;
-        float originalBottom = Readable(bytes + W_BOTTOM, sizeof(float))
-            ? *(float*)(bytes + W_BOTTOM) : 0.0f;
-        if (BuildAndDraw(game, bytes, &newBottom) &&
-            Readable(bytes + W_BOTTOM, sizeof(float)) && _finite(originalBottom) &&
-            _finite(newBottom) && newBottom > originalBottom &&
-            newBottom - originalBottom <= 1200.0f)
-        {
-            InterlockedIncrement64(&g_panelsDrawn);
-            if (InterlockedCompareExchange(&g_panelLogged, 1, 0) == 0)
-                g_host->log("stats storage shared chart active thread=%ld", threadId);
-            *(volatile float*)(bytes + W_BOTTOM) = newBottom;
-        }
-        else
-            RejectStorageHook(0x040, "post_draw_bottom_validation");
-    }
+    const auto start = StatsPerfNow();
+    __try { DrawPanel(game, window); }
     __except (g_host->faultFilter("stats storage shared chart", GetExceptionInformation()))
     {
         InterlockedIncrement64(&g_renderFaults);
         InterlockedExchange(&g_renderEnabled, 0);
         g_host->log("stats storage shared chart disabled after a fault; vanilla UI remains active");
     }
+    StatsPerfRender(start);
 }
 
 void StorageRenderInit(const TsmHost* host, unsigned char* exeBase,

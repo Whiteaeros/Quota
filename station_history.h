@@ -156,7 +156,7 @@ struct StationDispatchContext
     char epoch[STORAGE_EPOCH_CAPACITY];
 };
 
-// Init performs no game calls. The host readablePtr callback is the only game-memory seam.
+// Init performs no game calls. Sampling checks ranges and catches faults locally.
 bool StationHistoryInit(const TsmHost* host, const StationHistoryConfig* config);
 void StationHistoryReset(void);
 void StationHistoryBeginDispatch(const StationDispatchContext* context);
@@ -198,7 +198,7 @@ struct StationRecentBuilding
 int StationHistoryCopyRecent(int index, StationRecentBuilding* out);
 
 // One-shot live classification probe used by the panel hook for runtime
-// validation. Guarded reads via host readablePtr; skips unreadable persons.
+// validation. Range-checked SEH reads; skips unreadable persons.
 // total receives the waiting-vector size (the panel's summed total); counts[]
 // receives the four classified category counts; overCap flags a capped scan.
 bool StationHistoryProbeCounts(void* building, int* total, int counts[STATION_CATEGORY_COUNT], int* overCap);

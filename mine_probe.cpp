@@ -5,7 +5,7 @@
 // (sections 4.1-4.3 and the V1-V15 runtime-validation list).
 //
 // Structure mirrors vehicle_registry_probe.cpp: feature-flagged, throttled,
-// readablePtr + __try/faultFilter guarded, bounded, strictly read-only, touching
+// range checks + __try/faultFilter guarded, bounded, strictly read-only, touching
 // no shipping collector state. It runs inside the EXISTING dispatcher post-hook
 // (no new hook site, and explicitly NOT the shared extraction panel builder
 // 0x7C4190). It draws nothing and writes nothing to game memory.
@@ -14,6 +14,8 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "stats_sample_range.h"
+#include "stats_index.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -43,12 +45,11 @@ struct MineTrack
     long long ddcNonzero;// ticks +0xDDC was a finite value > 0
     long long ddcOverOne;// ticks +0xDDC was a finite value > 1.0
     long long lastTick;
-    int used;
 };
 static MineTrack g_track[MINEPROBE_TRACK_CAP];
 static long long g_trackOverflow = 0;
 
-static bool Readable(const void* pointer, size_t size)
+static bool RootReadable(const void* pointer, size_t size)
 {
     return pointer && g_host && g_host->readablePtr && g_host->readablePtr(pointer, size) != 0;
 }
@@ -61,7 +62,7 @@ static bool IsFiniteF(float x) { return x == x && x <= 3.4e38f && x >= -3.4e38f;
 static bool ReadName(const unsigned char* src, char* out, size_t capacity)
 {
     out[0] = 0;
-    if (!src || capacity < 2 || !Readable(src, capacity)) return false;
+    if (!src || capacity < 2 || !StatsSampleRange(src, capacity)) return false;
     size_t i = 0;
     for (; i + 1 < capacity; i++)
     {
@@ -78,14 +79,14 @@ static bool ReadName(const unsigned char* src, char* out, size_t capacity)
 // garbage bit pattern can never propagate into a comparison or an average.
 static float ReadF(const unsigned char* base, unsigned offset)
 {
-    if (!base || !Readable(base + offset, sizeof(float))) return MINEPROBE_FSENT;
+    if (!base || !StatsSampleRange(base + offset, sizeof(float))) return MINEPROBE_FSENT;
     float v = *(const float*)(base + offset);
     return IsFiniteF(v) ? v : MINEPROBE_FSENT;
 }
 
 static int ReadI(const unsigned char* base, unsigned offset)
 {
-    if (!base || !Readable(base + offset, sizeof(int))) return MINEPROBE_ISENT;
+    if (!base || !StatsSampleRange(base + offset, sizeof(int))) return MINEPROBE_ISENT;
     return *(const int*)(base + offset);
 }
 
@@ -94,8 +95,8 @@ static int ReadI(const unsigned char* base, unsigned offset)
 static int VectorCount(const unsigned char* base, unsigned beginOffset, unsigned endOffset)
 {
     if (!base) return MINEPROBE_ISENT;
-    if (!Readable(base + beginOffset, sizeof(void*)) ||
-        !Readable(base + endOffset, sizeof(void*)))
+    if (!StatsSampleRange(base + beginOffset, sizeof(void*)) ||
+        !StatsSampleRange(base + endOffset, sizeof(void*)))
         return MINEPROBE_ISENT;
     unsigned char* begin = *(unsigned char**)(base + beginOffset);
     unsigned char* end   = *(unsigned char**)(base + endOffset);
@@ -108,24 +109,24 @@ static int VectorCount(const unsigned char* base, unsigned beginOffset, unsigned
     return (int)n;
 }
 
-static int TrackFind(void* building)
-{
-    for (int i = 0; i < MINEPROBE_TRACK_CAP; ++i)
-        if (g_track[i].used && g_track[i].building == building) return i;
-    return -1;
-}
+static StatsIndex<MINEPROBE_TRACK_CAP> g_trackIndex;
+static int g_trackCount;
 
-// A free slot, or one whose building has not been seen for a while (rebuild /
-// save reload turns over the pointer set).
-static int TrackClaim(long long tick)
+// Slots fill in order. During a walk a refreshed slot cannot become stale,
+// so even under overflow we need only one pass for replacement candidates.
+static int TrackClaim(long long tick, int& cursor)
 {
-    int stale = -1;
-    for (int i = 0; i < MINEPROBE_TRACK_CAP; ++i)
+    if (g_trackCount < MINEPROBE_TRACK_CAP) return g_trackCount++;
+    while (cursor < MINEPROBE_TRACK_CAP)
     {
-        if (!g_track[i].used) return i;
-        if (stale < 0 && g_track[i].lastTick < tick - 4096) stale = i;
+        int slot = cursor++;
+        if (g_track[slot].lastTick < tick - 4096)
+        {
+            g_trackIndex.erase(g_track[slot].building);
+            return slot;
+        }
     }
-    return stale;
+    return -1;
 }
 
 // Per-mine snapshot. Plain POD only: this is built inside the SEH region, so no
@@ -162,8 +163,8 @@ static void ReadProduction(const unsigned char* typeDesc, MineSample* out)
     out->productionResource[0] = 0;
     unsigned beginOffset = g_config.productionRecipesOffset;
     unsigned endOffset = beginOffset + (unsigned)sizeof(void*);
-    if (!Readable(typeDesc + beginOffset, sizeof(void*)) ||
-        !Readable(typeDesc + endOffset, sizeof(void*)))
+    if (!StatsSampleRange(typeDesc + beginOffset, sizeof(void*)) ||
+        !StatsSampleRange(typeDesc + endOffset, sizeof(void*)))
         return;
     unsigned char* begin = *(unsigned char**)(typeDesc + beginOffset);
     unsigned char* end   = *(unsigned char**)(typeDesc + endOffset);
@@ -176,7 +177,7 @@ static void ReadProduction(const unsigned char* typeDesc, MineSample* out)
     if (count > 64) return;
     out->productionEntries = (int)count;
     if (count == 0) return;
-    if (!Readable(begin, (size_t)stride)) return;
+    if (!StatsSampleRange(begin, (size_t)stride)) return;
     unsigned char* resource = *(unsigned char**)begin;
     float rate = *(float*)(begin + sizeof(void*));
     out->maxRate = IsFiniteF(rate) ? rate : MINEPROBE_FSENT;
@@ -199,7 +200,7 @@ static void ReadStock(const unsigned char* building, MineSample* out)
     out->stockResource[0] = 0;
 
     unsigned vec = g_config.storageVectorOffset;
-    if (!Readable(building + vec, sizeof(void*) * 3)) return;
+    if (!StatsSampleRange(building + vec, sizeof(void*) * 3)) return;
     unsigned char* begin = *(unsigned char**)(building + vec);
     unsigned char* end   = *(unsigned char**)(building + vec + sizeof(void*));
     unsigned char* cap   = *(unsigned char**)(building + vec + sizeof(void*) * 2);
@@ -209,7 +210,7 @@ static void ReadStock(const unsigned char* building, MineSample* out)
     if ((!begin && (end || cap)) || a > b || b > c || ((b - a) % stride) != 0) return;
     unsigned long long records = (b - a) / stride;
     if (records > g_config.storageRecordCap) return;
-    if (records && !Readable(begin, (size_t)(b - a))) return;
+    if (records && !StatsSampleRange(begin, (size_t)(b - a))) return;
     out->stockRecords = (int)records;
     if (records == 0) { out->stockEntries = 0; return; }
 
@@ -230,7 +231,7 @@ static void ReadStock(const unsigned char* building, MineSample* out)
         return;
     unsigned long long entryCount = (e1 - e0) / entryStride;
     if (entryCount > 256) return;
-    if (entryCount && !Readable(entries, (size_t)(e1 - e0))) return;
+    if (entryCount && !StatsSampleRange(entries, (size_t)(e1 - e0))) return;
     out->stockEntries = (int)entryCount;
 
     float total = 0.0f;
@@ -249,16 +250,16 @@ static void ReadStock(const unsigned char* building, MineSample* out)
 }
 
 // The whole walk lives here so its enclosing __except (in Observe) contains no C++
-// object unwinding. Every game dereference is Readable-guarded; begin/end are
+// object unwinding. Every game dereference is range-guarded; begin/end are
 // snapshotted ONCE and re-validated per element. `report` gates ALL logging: the
 // tracking pass itself runs every tick.
-static void WalkMines(void* game, long long tick, bool report)
+static __declspec(noinline) void WalkMines(void* game, long long tick, bool report)
 {
     if (!game) return;
     unsigned char* g = (unsigned char*)game;
     const void* beginSlot = g + g_config.buildingsBeginOffset;
     const void* endSlot   = g + g_config.buildingsEndOffset;
-    if (!Readable(beginSlot, sizeof(void*)) || !Readable(endSlot, sizeof(void*)))
+    if (!RootReadable(beginSlot, sizeof(void*)) || !RootReadable(endSlot, sizeof(void*)))
     {
         if (report) g_host->log("stats MINEPROBE tick=%lld state=vector_slot_unreadable", tick);
         return;
@@ -288,7 +289,7 @@ static void WalkMines(void* game, long long tick, bool report)
                         tick, count, g_config.countCap);
         return;
     }
-    if (count && !Readable(begin, (size_t)(b - a)))
+    if (count && !RootReadable(begin, (size_t)(b - a)))
     {
         if (report)
             g_host->log("stats MINEPROBE tick=%lld state=array_unreadable count=%llu", tick, count);
@@ -302,13 +303,14 @@ static void WalkMines(void* game, long long tick, bool report)
     long long minesEverOverOne = 0;
     float ddcMaxAny = MINEPROBE_FSENT;
 
+    int staleCursor = 0;
     for (unsigned long long i = 0; i < count; ++i)
     {
         unsigned char* building = begin[i];
-        if (!building || !Readable(building + g_config.buildingTypeDescOffset, sizeof(void*)))
+        if (!building || !StatsSampleRange(building + g_config.buildingTypeDescOffset, sizeof(void*)))
         { if (building) unreadable++; continue; }
         unsigned char* typeDesc = *(unsigned char**)(building + g_config.buildingTypeDescOffset);
-        if (!typeDesc || !Readable(typeDesc + g_config.typeDescTypeOffset, sizeof(int)))
+        if (!typeDesc || !StatsSampleRange(typeDesc + g_config.typeDescTypeOffset, sizeof(int)))
         { unreadable++; continue; }
         if (*(int*)(typeDesc + g_config.typeDescTypeOffset) != (int)g_config.mineType) continue;
         mines++;
@@ -316,20 +318,20 @@ static void WalkMines(void* game, long long tick, bool report)
         // --- tracking pass (every tick) -------------------------------------
         float ddc = ReadF(building, g_config.rateOffset);
         float de0 = ReadF(building, g_config.smoothedRateOffset);
-        int slot = TrackFind(building);
+        int slot = g_trackIndex.find(building);
         if (slot < 0)
         {
-            slot = TrackClaim(tick);
+            slot = TrackClaim(tick, staleCursor);
             if (slot < 0) { g_trackOverflow++; }
             else
             {
                 g_track[slot].building = building;
+                g_trackIndex.put(building, slot);
                 g_track[slot].ddcMax = MINEPROBE_FSENT;
                 g_track[slot].de0Max = MINEPROBE_FSENT;
                 g_track[slot].samples = 0;
                 g_track[slot].ddcNonzero = 0;
                 g_track[slot].ddcOverOne = 0;
-                g_track[slot].used = 1;
             }
         }
         if (slot >= 0)
@@ -366,7 +368,7 @@ static void WalkMines(void* game, long long tick, bool report)
         s.mechanisms = VectorCount(building, g_config.mechanismsBeginOffset,
                                    g_config.mechanismsEndOffset);
         s.mechanismsNeeded = ReadI(typeDesc, g_config.mechanismsNeededOffset);
-        if (!Readable(building + g_config.powerPointerOffset, sizeof(void*)))
+        if (!StatsSampleRange(building + g_config.powerPointerOffset, sizeof(void*)))
             s.powerPointerNonNull = MINEPROBE_ISENT;
         else
             s.powerPointerNonNull =
@@ -427,11 +429,13 @@ bool MineProbeInit(const TsmHost* host, const MineProbeConfig* config)
     g_lastReportTick = -1;
     g_summaryOnce = 0;
     g_trackOverflow = 0;
+    g_trackIndex.clear();
+    g_trackCount = 0;
     memset(g_track, 0, sizeof(g_track));
     return true;
 }
 
-void MineProbeObserve(void* game, long long tick)
+__declspec(noinline) void MineProbeObserve(void* game, long long tick)
 {
     if (!g_config.enabled || !g_host) return;
     if (InterlockedCompareExchange(&g_disabled, 0, 0)) return;

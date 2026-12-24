@@ -263,7 +263,7 @@ Required future gates are:
 | capacity model | both are demand-following; no low-output alerts without requested demand | required semantic contract |
 
 Static evidence artifacts are
-`factory-panel-caller-tail.asm` (local disassembly scratch),
+`<local-workspace>`,
 `factory-panel-callers.txt`, `factory-panel.c`, `building_dispatcher.c`,
 `factory-tick-1d1e10.c`, `power-heat-routines.c`, `power-heat-callees.c`, and
 `heat-107c-extra.c`. Canonical supporting evidence is in `M0_5_DECISIONS.md` and

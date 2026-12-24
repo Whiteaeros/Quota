@@ -400,8 +400,18 @@ struct PanelLoad
 // The building and what it is, or why it is not to be looked at further: LANE_SAMPLED, and
 // everything of `sample` but its values, when it is. False readings are LANE_UNREADABLE.
 LaneOutcome PanelIdentify(const void* building, const void* typeDescriptor, int type, LaneSample* sample);
-// The vehicles that have this office for their home, one after the other, at most `limit`.
-bool PanelOfficeVehicles(const void* office, int type, const void** out, int limit, int* count);
+// The immediately preceding office observation can supply the tickets, too.
+// Only valid on the simulation thread, until the next PanelFamiliesObserve.
+struct PanelVehicle
+{
+    const void* vehicle;
+    bool home;
+    PanelLoad load; // valid only for a complete fleet sample
+};
+void PanelShareFleet(bool enabled);
+LaneOutcome PanelTicketOffice(const void* office, const void* typeDescriptor, int type,
+                              LaneSample* sample, const PanelVehicle** vehicles,
+                              int* count, int* out, bool* loadsKnown);
 bool PanelReadLoad(const void* vehicle, int officeType, PanelLoad* load);
 // The definition of a building and where it stands, in quarters of a metre.
 bool PanelReadPlace(const void* building, char (&definition)[LANE_DEFINITION_CAPACITY], int* qx, int* qz);

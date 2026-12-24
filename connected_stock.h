@@ -7,6 +7,7 @@
 // No recursion through buildings: a store shared by two plants is available to each,
 // not an extra store owned by either. No changes to storage histories or transactions.
 #include "panel_families.h"
+#include "stats_index.h"
 
 #define CS_PORTS          0xA10
 #define CS_PORT_STRIDE    0x60
@@ -61,24 +62,31 @@ struct FuelWalk
     Draw draws[MAX_PLANTS * MAX_PORTS];
     int count, used;
 
+    StatsIndex<MAX_PLANTS> index;
+
+    void Reset()
+    {
+        if (count) index.clear();
+        count = used = 0;
+    }
+
     Plant* Find(const void* building)
     {
-        for (int i = 0; i < count; ++i)
-            if (plants[i].building == building) return &plants[i];
-        return NULL;
+        int i = index.find(building);
+        return i >= 0 ? &plants[i] : NULL;
     }
 };
 inline FuelWalk walk; // reset by PanelFamiliesBeginDispatch, finished after HeatHistoryEndDispatch
 
 // As in the panel, an idle day is a zero; an unmeasured day is not.
 template<class History, class Burn>
-static void RecordBurn(const History& history, Burn burn)
+static void RecordBurn(const History& history, Burn burn, Plant* plant, int maxDays)
 {
-    Plant* plant = walk.Find(history.building);
     if (!plant) return;
     double total = 0.0;
     int count = 0;
-    for (int i = history.dayCount - 1; i >= 0 && count < 7; --i)
+    const int first = history.dayCount > maxDays ? history.dayCount - maxDays : 0;
+    for (int i = history.dayCount - 1; i >= first && count < 7; --i)
     {
         const double value = burn(history.days[i]);
         if (!_finite(value) || value < 0.0) continue;
@@ -86,6 +94,12 @@ static void RecordBurn(const History& history, Burn burn)
         ++count;
     }
     if (count && _finite(total)) plant->burn = total / count;
+}
+
+template<class History, class Burn>
+static void RecordBurn(const History& history, Burn burn)
+{
+    RecordBurn(history, burn, walk.Find(history.building), history.dayCount);
 }
 
 template<class T> static T Get(Ptr p, size_t offset) { return *(const T*)(p + offset); }
@@ -211,54 +225,96 @@ static void Add(Ptr supplier, unsigned modes, Ptr resource, bool factories, Stoc
     }
 }
 
-static Stock Read(const void* owner, const void* resource, bool factories, double localFuel = -1.0)
+// Local to one building sample. The physical routes are the same for all inputs;
+// supplier eligibility, quantities, and faults in supplier records are per resource.
+struct Graph
+{
+    struct Source { Ptr supplier; unsigned modes; } sources[MAX_PORTS];
+    int used;
+};
+
+static __declspec(noinline) int CollectRoutes(Ptr building, Graph& graph)
+{
+    Ptr ports;
+    int count = Vector(building, CS_PORTS, CS_PORT_STRIDE, MAX_PORTS, ports);
+    if (count <= 0) return 0;
+    // Most buildings have at most a few links. Avoid clearing a hash table
+    // in that case, but never linearly search a long list of suppliers.
+    StatsIndex<MAX_PORTS> index;
+    const bool indexed = count > 8;
+    if (indexed) index.clear();
+    int used = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        Ptr port = ports + i * CS_PORT_STRIDE;
+        int kind = Get<int>(port, 0);
+        Ptr supplier = Supplier(building, port, kind);
+        if (!supplier || supplier == building) continue;
+        int j = indexed ? index.find(supplier) : 0;
+        if (!indexed) while (j < used && graph.sources[j].supplier != supplier) ++j;
+        if (j < 0 || j == used)
+        {
+            j = used++;
+            graph.sources[j] = { supplier, 0 };
+            if (indexed) index.put(supplier, j);
+        }
+        // The first route may not carry this good. Merge parallel routes before
+        // testing storage kinds, and never count the same supplier twice.
+        graph.sources[j].modes |= 1u << kind;
+    }
+    return used;
+}
+
+// Keep real game reads in non-inlined callees of the SEH frames, even at -O2.
+static __declspec(noinline) void Collect(const void* owner, Graph& graph)
+{
+    __try { graph.used = owner ? CollectRoutes((Ptr)owner, graph) : 0; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { graph.used = 0; }
+}
+
+static __declspec(noinline) Stock ReadSources(const Graph& graph, Ptr resource, bool factories,
+                                              Ptr building, double localFuel)
 {
     Stock total = {};
-    __try
+    Stock stocks[MAX_PORTS];
+    for (int i = 0; i < graph.used; ++i)
     {
-        Ptr building = (Ptr)owner, ports;
-        if (!building || !resource) return total;
-        int count = Vector(building, CS_PORTS, CS_PORT_STRIDE, MAX_PORTS, ports);
-        // Merge parallel routes before testing storage kinds: the first route may
-        // not carry this resource, and a second usable route must not double it.
-        struct Source { Ptr supplier; unsigned modes; Stock stock; } sources[MAX_PORTS];
-        int used = 0;
-        for (int i = 0; i < count; ++i)
-        {
-            Ptr port = ports + i * CS_PORT_STRIDE;
-            int kind = Get<int>(port, 0);
-            Ptr supplier = Supplier(building, port, kind);
-            if (!supplier || supplier == building) continue;
-            int j = 0;
-            while (j < used && sources[j].supplier != supplier) ++j;
-            if (j == used) sources[used++] = { supplier, 0 };
-            sources[j].modes |= 1u << kind;
-        }
-        for (int i = 0; i < used; ++i)
-        {
-            Source& source = sources[i];
-            Add(source.supplier, source.modes, (Ptr)resource, factories, source.stock);
-            total.quantity += source.stock.quantity;
-            total.capacity += source.stock.capacity;
-            total.found |= source.stock.found;
-        }
-        // Register only after the entire link walk succeeded. No partial claim on a fault.
-        if (localFuel >= 0.0 && total.found && walk.count < MAX_PLANTS && !walk.Find(owner) &&
-            Get<float>(building, CS_COMPLETE) >= 1.0f && !building[CS_DEMOLISHED] &&
-            !building[PF_B_INACTIVE] && !Get<Ptr>(building, PF_B_REBUILD_JOB))
-        {
-            Plant* plant = &walk.plants[walk.count++];
-            *plant = { owner, localFuel };
-            for (int i = 0; i < used; ++i)
-                if (sources[i].stock.found)
-                    walk.draws[walk.used++] = { sources[i].supplier, resource, plant, sources[i].stock.quantity };
-        }
+        const Graph::Source& source = graph.sources[i];
+        Stock& stock = stocks[i];
+        stock = {};
+        Add(source.supplier, source.modes, resource, factories, stock);
+        total.quantity += stock.quantity;
+        total.capacity += stock.capacity;
+        total.found |= stock.found;
     }
-    __except (EXCEPTION_EXECUTE_HANDLER)
+    // Register only after the entire link walk succeeded. No partial claim on a fault.
+    if (localFuel >= 0.0 && total.found && walk.count < MAX_PLANTS && !walk.Find(building) &&
+        Get<float>(building, CS_COMPLETE) >= 1.0f && !building[CS_DEMOLISHED] &&
+        !building[PF_B_INACTIVE] && !Get<Ptr>(building, PF_B_REBUILD_JOB))
     {
-        // A stale link must not disable the collector or publish a partial sum.
-        return {};
+        walk.index.put(building, walk.count);
+        Plant* plant = &walk.plants[walk.count++];
+        *plant = { building, localFuel };
+        for (int i = 0; i < graph.used; ++i)
+            if (stocks[i].found)
+                walk.draws[walk.used++] = { graph.sources[i].supplier, resource, plant, stocks[i].quantity };
     }
     return total;
+}
+
+static __declspec(noinline) Stock Read(const Graph& graph, const void* resource, bool factories,
+                                      const void* owner = NULL, double localFuel = -1.0)
+{
+    if (!resource || !graph.used) return {};
+    __try { return ReadSources(graph, (Ptr)resource, factories, (Ptr)owner, localFuel); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return {}; }
+}
+
+static Stock Read(const void* owner, const void* resource, bool factories, double localFuel = -1.0)
+{
+    if (!owner || !resource) return {};
+    Graph graph;
+    Collect(owner, graph);
+    return Read(graph, resource, factories, owner, localFuel);
 }
 }

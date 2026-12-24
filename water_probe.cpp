@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <float.h>
 #include <string.h>
+#include "stats_sample_range.h"
 
 #define W_BUILDING 0x240
 #define DEFINITION_CAPACITY 256
@@ -31,15 +32,9 @@ static volatile LONG64 g_faults;
 static void* g_nativeWater;
 static void* g_nativeUsageWater;
 
-static bool Readable(const void* pointer, size_t size)
-{
-    return pointer && g_host && g_host->readablePtr &&
-           g_host->readablePtr(pointer, size) != 0;
-}
-
 static bool ReadName(const unsigned char* source, char* out)
 {
-    if (!Readable(source, DEFINITION_CAPACITY)) return false;
+    if (!StatsSampleRange(source, DEFINITION_CAPACITY)) return false;
     const char* end = (const char*)memchr(source, 0, DEFINITION_CAPACITY);
     if (!end || end == (const char*)source) return false;
     size_t length = (size_t)(end - (const char*)source);
@@ -58,7 +53,7 @@ static bool RecipeContains(unsigned char* typeDesc, unsigned offset, void* expec
 {
     *valid = false;
     if (!expected || !g_config.recipeEntrySize || g_config.recipeEntrySize > 0x100 ||
-        !Readable(typeDesc + offset, sizeof(void*) * 2))
+        !StatsSampleRange(typeDesc + offset, sizeof(void*) * 2))
         return false;
     unsigned char* begin = *(unsigned char**)(typeDesc + offset);
     unsigned char* end = *(unsigned char**)(typeDesc + offset + sizeof(void*));
@@ -67,7 +62,7 @@ static bool RecipeContains(unsigned char* typeDesc, unsigned offset, void* expec
     if (!begin && !end) { *valid = true; return false; }
     if (!begin || !end || last < first || (last - first) % g_config.recipeEntrySize != 0 ||
         (last - first) / g_config.recipeEntrySize > 16 ||
-        (last != first && !Readable(begin, (size_t)(last - first))))
+        (last != first && !StatsSampleRange(begin, (size_t)(last - first))))
         return false;
     *valid = true;
     for (unsigned char* entry = begin; entry != end; entry += g_config.recipeEntrySize)
@@ -103,7 +98,7 @@ void WaterPanelProbeSetNativeDescriptors(void* water, void* usageWater)
     InterlockedExchangePointer(&g_nativeUsageWater, usageWater);
 }
 
-void WaterPanelProbeObserve(void* windowPointer)
+static __declspec(noinline) void ObserveWindow(void* windowPointer)
 {
     if (!InterlockedCompareExchange(&g_enabled, 0, 0) ||
         InterlockedCompareExchange(&g_faulted, 0, 0) || !windowPointer)
@@ -114,11 +109,11 @@ void WaterPanelProbeObserve(void* windowPointer)
     if (owner && owner != thread) return;
 
     unsigned char* window = (unsigned char*)windowPointer;
-    if (!Readable(window + W_BUILDING, sizeof(void*))) return;
+    if (!StatsSampleRange(window + W_BUILDING, sizeof(void*))) return;
     unsigned char* building = *(unsigned char**)(window + W_BUILDING);
-    if (!building || !Readable(building + g_config.buildingTypeDescOffset, sizeof(void*))) return;
+    if (!building || !StatsSampleRange(building + g_config.buildingTypeDescOffset, sizeof(void*))) return;
     unsigned char* typeDesc = *(unsigned char**)(building + g_config.buildingTypeDescOffset);
-    if (!typeDesc || !Readable(typeDesc + g_config.typeDescTypeOffset, sizeof(int))) return;
+    if (!typeDesc || !StatsSampleRange(typeDesc + g_config.typeDescTypeOffset, sizeof(int))) return;
     int type = *(int*)(typeDesc + g_config.typeDescTypeOffset);
     if (type != 97 && type != 98) return;
 
@@ -127,7 +122,7 @@ void WaterPanelProbeObserve(void* windowPointer)
     // The building's own copy of the name is empty until the republic is first saved.
     bool identityValid =
         ReadName(typeDesc + g_config.typeDescNameOffset, descriptor) &&
-        Readable(building + g_config.buildingDefinitionOffset, 1) &&
+        StatsSampleRange(building + g_config.buildingDefinitionOffset, 1) &&
         (!*(building + g_config.buildingDefinitionOffset) ||
          (ReadName(building + g_config.buildingDefinitionOffset, serialized) &&
           strcmp(descriptor, serialized) == 0));
@@ -145,7 +140,7 @@ void WaterPanelProbeObserve(void* windowPointer)
     if (!attributionValid) InterlockedIncrement64(&g_attributionMismatches);
 
     float rate = -1.0f;
-    bool rateValid = Readable(building + WATER_PROCESSING_RATE_OFFSET, sizeof(float));
+    bool rateValid = StatsSampleRange(building + WATER_PROCESSING_RATE_OFFSET, sizeof(float));
     if (rateValid)
     {
         rate = *(float*)(building + WATER_PROCESSING_RATE_OFFSET);
@@ -163,6 +158,12 @@ void WaterPanelProbeObserve(void* windowPointer)
                     recipeOutput ? 1 : 0,
                     attributionValid ? "pinned-native-descriptor-matched" : "unconfirmed",
                     rateValid ? rate : -1.0f);
+}
+
+__declspec(noinline) void WaterPanelProbeObserve(void* windowPointer)
+{
+    __try { ObserveWindow(windowPointer); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { WaterPanelProbeRecordFault(); }
 }
 
 void WaterPanelProbeRecordFault(void)

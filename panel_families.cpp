@@ -12,11 +12,13 @@
 #include <windows.h>
 #include "stats_crew.h"
 #include "stats_sample_range.h"
+#include "stats_history_index.h"
 #include <float.h>
 #include <limits.h>
 #include <math.h>
 #include "connected_stock.h"
 #include <algorithm>
+#include <intrin.h>
 #include <string.h>
 
 const char* const kServiceGoods[SERVICE_GOODS] = { "food", "meat", "clothes", "eletronics", "alcohol" };
@@ -460,7 +462,7 @@ bool ReadLoad(const void* vehicle, bool whole, PanelLoad* load)
     const void* good = NULL;
     double amount = 0.0, room = 0.0;
     bool unknown = false, holds = false, roomless = false, refuse = false, other = false, mixed = false;
-    for (int pass = 0; pass < 2; ++pass)
+    for (int pass = 0; pass < 2 && (!pass || good); ++pass)
         for (int i = -1; i < count; ++i)
         {
             const void* unit = i < 0 ? vehicle : ((const void* const*)trailers)[i];
@@ -541,7 +543,8 @@ struct StuckOffice
 struct SharedFuel
 {
     int count;
-    struct { const void* building; double days; } entries[ConnectedStock::MAX_PLANTS];
+    StatsIndex<ConnectedStock::MAX_PLANTS> index;
+    double days[ConnectedStock::MAX_PLANTS];
 };
 struct StuckFrame
 {
@@ -549,6 +552,7 @@ struct StuckFrame
     char epoch[LANE_EPOCH_CAPACITY];
     long long loadState;
     int count;
+    StatsHistoryIndex<3 * 128> index;
     StuckOffice offices[3 * 128]; // capacities of the road, rail and technical lanes
 };
 StuckFrame g_stuckFrames[2];
@@ -567,6 +571,7 @@ void SharedRunways()
 {
     using namespace ConnectedStock;
     SharedFuel& result = g_writing->fuel;
+    if (result.count) result.index.clear();
     result.count = 0;
     if (!g_writing->loadState) return;
     // A pause takes no heat samples. Keep the estimate from this same load.
@@ -578,11 +583,15 @@ void SharedRunways()
     }
     if (!(_finite(g_weight) && g_weight > 0.0) || walk.count < 2) return;
     // Heat supplied its rates when publishing. Power days are available after LaneEndDispatch.
-    static LaneRecentBuilding recent;
     BuildingLane* power = PanelFamilyLane(PANEL_FAMILY_POWER);
-    for (int i = 0; i < LaneSlots(power); ++i)
-        if (LaneCopyRecent(power, i, &recent) > 0 && recent.loadState == g_writing->loadState)
-            RecordBurn(recent, [](const LaneDay& day) { return day.values[POWER_FUEL].quantity; });
+    for (int i = 0; power && i < walk.count; ++i)
+    {
+        Plant* plant = &walk.plants[i];
+        const LaneHistory* history = LanePublishedHistory(power, plant->building, g_writing->loadState);
+        if (history)
+            RecordBurn(*history, [](const LaneDay& day) { return day.values[POWER_FUEL].quantity; },
+                       plant, LANE_RECENT_DAYS);
+    }
 
     // Only this store's consumers compete for its stock. Local and private stores
     // last at the plant's own rate; neither is divided by a neighbour's burn.
@@ -614,14 +623,30 @@ void SharedRunways()
     for (int i = 0; i < walk.count; ++i)
     {
         const Plant& plant = walk.plants[i];
-        if (plant.shared && _finite(plant.days)) result.entries[result.count++] = { plant.building, plant.days };
+        if (!plant.shared || !_finite(plant.days)) continue;
+        result.index.put(plant.building, result.count);
+        result.days[result.count++] = plant.days;
     }
 }
 
+// The tickets are sampled immediately after the office on the simulation thread.
+// Keep just that one successful observation, never pointers to game-owned arrays.
+bool g_shareFleet;
+const void* g_fleetOffice;
+const void* g_fleetDescriptor;
+LaneSample g_sample;
+PanelVehicle g_fleet[MACHINE_LIMIT];
+
 void PublishStuck(bool complete)
 {
+    g_fleetOffice = NULL;
     if (complete) SharedRunways();
-    else g_writing->fuel.count = g_writing->count = 0;
+    else
+    {
+        if (g_writing->fuel.count) g_writing->fuel.index.clear();
+        if (g_writing->count) g_writing->index.clear();
+        g_writing->fuel.count = g_writing->count = 0;
+    }
     AcquireSRWLockExclusive(&g_stuckLock);
     StuckFrame* old = g_published;
     g_published = g_writing;
@@ -638,20 +663,22 @@ int CopyOfficeDetail(int family, void* building, Copy copy)
     int count = 0;
     AcquireSRWLockShared(&g_stuckLock);
     if (now == g_published->loadState)
-        for (int i = 0; i < g_published->count; ++i)
+    {
+        for (int i = g_published->index.find(building); i >= 0; i = g_published->index.next(i))
         {
             const StuckOffice* office = &g_published->offices[i];
-            if (office->building != building || office->family != family) continue;
+            if (office->family != family) continue;
             count = copy(office);
             break;
         }
+    }
     ReleaseSRWLockShared(&g_stuckLock);
     return count;
 }
 
 // Don't let a bad name spoil the measurements, or turn one tooltip row into several.
 template <size_t N>
-bool CopyLiveName(const wchar_t* text, wchar_t (&name)[N])
+__declspec(noinline) bool CopyLiveName(const wchar_t* text, wchar_t (&name)[N])
 {
     if (!text) return false;
     __try
@@ -660,7 +687,7 @@ bool CopyLiveName(const wchar_t* text, wchar_t (&name)[N])
         bool high = false;
         for (size_t i = 0; i < N; ++i)
         {
-            const wchar_t c = copy[i] = text[i];
+            const wchar_t c = copy[i] = ((const volatile wchar_t*)text)[i];
             if (high != (c >= 0xDC00 && c <= 0xDFFF)) return false;
             high = c >= 0xD800 && c <= 0xDBFF;
             if (!c && i)
@@ -730,9 +757,11 @@ bool ReadFleet(const void* const* vehicles, int count, const void* office, bool 
             if (trains && !IsLocomotive(vehicle)) continue;
             PanelLoad load = {};
             if (!ReadLoad(vehicle, trains, &load)) return false;
+            if (g_shareFleet) g_fleet[found.home] = { vehicle, false, load };
             ++found.home;
             if (At<const void*>(vehicle, PF_V_STANDS_IN) == office)
             {
+                if (g_shareFleet) g_fleet[found.home - 1].home = true;
                 if (load.laden) ++found.parkedLaden;
                 if (!trains && load.laden) NoteStuck(vehicle, load.good, load.amount);
                 continue;
@@ -851,8 +880,14 @@ bool ReadCrew(const void* const* vehicles, int count, const void* office, Crew* 
 
 // Whether an assignment is about `resource`. With nothing ticked it is about all the building
 // stores, but not about taking its raw materials away or bringing it its own products.
+struct AssignmentIndex
+{
+    StatsIndex<OFFICE_GOODS_LIMIT> entries;
+    int examined;
+};
+
 bool IsAssigned(const unsigned char* goods, int ticked, const void* typeDesc, size_t recipe,
-                const void* resource)
+                const void* resource, AssignmentIndex& index)
 {
     size_t stride = PF_S_ENTRY_STRIDE;
     const bool any = !ticked;
@@ -860,6 +895,20 @@ bool IsAssigned(const unsigned char* goods, int ticked, const void* typeDesc, si
     {
         stride = g_config.recipeEntrySize;
         if (!ReadVector(typeDesc, recipe, stride, ENTRY_LIMIT, &goods, &ticked, false)) return false;
+    }
+    // Index long lists lazily. A malformed tail after the last needed entry
+    // must not fault a sample that the original short-circuit search could read.
+    if (ticked > 8)
+    {
+        if (!index.examined) index.entries.clear();
+        else if (index.entries.find(resource) >= 0) return !any;
+        while (index.examined < ticked)
+        {
+            const void* entry = At<const void*>(goods, (size_t)index.examined++ * stride);
+            index.entries.put(entry, 0);
+            if (entry == resource) return !any;
+        }
+        return any;
     }
     for (int i = 0; i < ticked; ++i)
         if (At<const void*>(goods, (size_t)i * stride) == resource) return !any;
@@ -901,8 +950,11 @@ void NoteEmpty(EmptyTarget* row, const void* building, const void* typeDesc, con
 // How many goods this office is to bring to its destinations, and how many of them are gone
 // there. The pairs are those the game makes its own list of tasks from (0x1FCE00): a source and
 // another building as destination, both valid, both about the good, and both with a store for it.
-bool ReadDestinations(const void* office, int* goods, int* gone)
+__declspec(noinline) bool CollectDestinations(const void* office, int* goods, int* gone)
 {
+    // Simulation-only scratch. One table per office, one per assignment.
+    static StatsIndex<OFFICE_GOODS_LIMIT> offeredIndex;
+    static AssignmentIndex assignmentIndex;
     const void* offered[OFFICE_GOODS_LIMIT];
     int from[OFFICE_GOODS_LIMIT]; // the one source of it, or -1 for several
     double stock[OFFICE_GOODS_LIMIT]; // total on the shelves of this one assignment
@@ -911,12 +963,12 @@ bool ReadDestinations(const void* office, int* goods, int* gone)
     int offers = 0, emptyCount = 0;
     bool anyStock = false;
     *goods = *gone = 0;
-    __try
     {
         const unsigned char* list;
         int count = 0;
         if (!ReadVector(office, PF_B_ASSIGNMENTS_BEGIN, sizeof(void*), ASSIGNMENT_LIMIT, &list, &count, false))
             return false;
+        if (count) offeredIndex.clear();
         for (int unload = 0; unload < 2; ++unload)
             for (int i = 0; i < count; ++i)
             {
@@ -936,12 +988,15 @@ bool ReadDestinations(const void* office, int* goods, int* gone)
                 if (!ReadVector(station, PF_D_GOODS, PF_S_ENTRY_STRIDE, OFFICE_GOODS_LIMIT, &ticks, &ticked, false))
                     return false;
                 const size_t recipe = unload ? g_config.productionRecipesOffset : g_config.consumptionRecipesOffset;
-                for (int good = 0; good < offers; ++good) stock[good] = -1.0;
+                assignmentIndex.examined = 0;
+                // Preserve the order in which the office offered its goods, without
+                // clearing and scanning all of them for every single assignment.
+                unsigned long long present[(OFFICE_GOODS_LIMIT + 63) / 64] = {};
                 if (!WalkShelves(building, false, false, [&](const void* resource, double quantity, double capacity) {
                         if (!(capacity > 0.0) ||
-                            !IsAssigned(ticks, ticked, typeDesc, recipe, resource)) return;
-                        int good = 0;
-                        while (good < offers && offered[good] != resource) ++good;
+                            !IsAssigned(ticks, ticked, typeDesc, recipe, resource, assignmentIndex)) return;
+                        int good = offeredIndex.find(resource);
+                        if (good < 0) good = offers;
                         if (unload)
                         {
                             if (good == offers || from[good] == i) return;
@@ -949,17 +1004,24 @@ bool ReadDestinations(const void* office, int* goods, int* gone)
                         else if (good == offers)
                         {
                             if (offers >= OFFICE_GOODS_LIMIT) return;
+                            offeredIndex.put(resource, good);
                             offered[offers++] = resource;
                             from[good] = i;
-                            stock[good] = 0.0;
                         }
                         else if (from[good] != i) from[good] = -1;
-                        stock[good] = (stock[good] < 0.0 ? 0.0 : stock[good]) + quantity;
+                        auto& bits = present[good / 64];
+                        const auto bit = 1ULL << (good % 64);
+                        stock[good] = (bits & bit ? stock[good] : 0.0) + quantity;
+                        bits |= bit;
                         if (!unload && stock[good] >= PF_STOCK_NONE) stocked[good] = true;
                     })) return false;
-                for (int good = 0; unload && good < offers; ++good)
+                if (!unload) continue;
+                for (int word = 0; word < (int)_countof(present); ++word)
+                for (auto bits = present[word]; bits; bits &= bits - 1)
                 {
-                    if (stock[good] < 0.0) continue;
+                    unsigned long bit;
+                    _BitScanForward64(&bit, bits);
+                    int good = word * 64 + (int)bit;
                     ++*goods;
                     if (stock[good] < PF_STOCK_NONE)
                     {
@@ -971,7 +1033,6 @@ bool ReadDestinations(const void* office, int* goods, int* gone)
                 }
             }
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     // A fault in the last assignment invalidates even the first detail, but not the fleet.
     if (detail)
     {
@@ -979,6 +1040,12 @@ bool ReadDestinations(const void* office, int* goods, int* gone)
         detail->sourcesHadStock = anyStock;
     }
     return true;
+}
+
+__declspec(noinline) bool ReadDestinations(const void* office, int* goods, int* gone)
+{
+    __try { return CollectDestinations(office, goods, gone); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 struct Yard { int wagons, laden; };
@@ -1204,7 +1271,7 @@ LaneOutcome ReadConstruction(const void* building, LaneSample* sample)
     return LANE_SAMPLED;
 }
 
-LaneOutcome Identify(const void* building, const void* typeDesc, int type, LaneSample* sample)
+__declspec(noinline) LaneOutcome Identify(const void* building, const void* typeDesc, int type, LaneSample* sample)
 {
     memset(sample, 0, sizeof(*sample));
     // Every direct field read below, and of an office or a plant, lies inside these two blocks.
@@ -1233,7 +1300,7 @@ LaneOutcome Identify(const void* building, const void* typeDesc, int type, LaneS
     return LANE_SAMPLED;
 }
 
-LaneOutcome ReadBuilding(const void* building, const void* typeDesc, int type, LaneSample* sample,
+__declspec(noinline) LaneOutcome ReadBuilding(const void* building, const void* typeDesc, int type, LaneSample* sample,
                          const PanelTransactions* transactions)
 {
     const LaneOutcome identified = Identify(building, typeDesc, type, sample);
@@ -1345,7 +1412,9 @@ int PanelFamilyCopyEmptyTargets(int family, void* building, PanelEmptyTarget* ou
 
 void PanelFamiliesBeginDispatch(const LaneDispatchContext* context)
 {
-    ConnectedStock::walk.count = ConnectedStock::walk.used = 0;
+    g_fleetOffice = NULL;
+    ConnectedStock::walk.Reset();
+    if (g_writing->count) g_writing->index.clear();
     g_writing->count = 0;
     g_writing->loadState = context->contextSettled ? context->loadState : 0;
     memcpy(g_writing->epoch, context->epoch, sizeof(g_writing->epoch));
@@ -1354,9 +1423,10 @@ void PanelFamiliesBeginDispatch(const LaneDispatchContext* context)
         LaneBeginDispatch(PanelFamilyLane(family), context);
 }
 
-void PanelFamiliesObserve(void* building, void* typeDescriptor, int type,
+__declspec(noinline) void PanelFamiliesObserve(void* building, void* typeDescriptor, int type,
                           const PanelTransactions* transactions)
 {
+    g_fleetOffice = NULL;
     const int mine = PanelFamilyOfType(type);
     for (int family = 0; family < PANEL_FAMILIES; ++family)
         if (family != mine) LaneObserveOther(PanelFamilyLane(family), building);
@@ -1369,21 +1439,29 @@ void PanelFamiliesObserve(void* building, void* typeDescriptor, int type,
         office->count = office->emptyCount = 0;
         office->sourcesHadStock = false;
     }
-    static LaneSample sample; // simulation thread only
+    LaneSample& sample = g_sample; // simulation thread only
     LaneOutcome outcome;
     __try { outcome = ReadBuilding(building, typeDescriptor, type, &sample, transactions); }
     __except (EXCEPTION_EXECUTE_HANDLER) { outcome = LANE_UNREADABLE; }
     LaneObserve(lane, building, outcome, &sample);
+    if (g_shareFleet && outcome == LANE_SAMPLED &&
+        (mine == PANEL_FAMILY_DISTRIBUTION || mine == PANEL_FAMILY_RAIL_OFFICE))
+    {
+        g_fleetOffice = building;
+        g_fleetDescriptor = typeDescriptor;
+    }
     if (outcome == LANE_SAMPLED && office && (office->count || office->emptyCount))
     {
         office->building = building;
         office->family = mine;
+        g_writing->index.put(building, g_writing->count);
         ++g_writing->count;
     }
 }
 
 void PanelFamiliesRecordUnread(void* building, int type)
 {
+    g_fleetOffice = NULL;
     const int mine = PanelFamilyOfType(type);
     for (int family = 0; family < PANEL_FAMILIES; ++family)
         if (type < 0 || family == mine) LaneRecordUnread(PanelFamilyLane(family), building, family == mine);
@@ -1408,12 +1486,10 @@ double PanelSharedRunway(const void* building, long long loadState)
     double days = -1.0;
     AcquireSRWLockShared(&g_stuckLock);
     if (loadState == g_published->loadState)
-        for (int i = 0; i < g_published->fuel.count; ++i)
-            if (g_published->fuel.entries[i].building == building)
-            {
-                days = g_published->fuel.entries[i].days;
-                break;
-            }
+    {
+        int i = g_published->fuel.index.find(building);
+        if (i >= 0) days = g_published->fuel.days[i];
+    }
     ReleaseSRWLockShared(&g_stuckLock);
     return days;
 }
@@ -1453,31 +1529,63 @@ bool PanelFamiliesSelfTest(const TsmHost* host)
            PanelFamilyOfType(PF_FIELD) < 0 && PanelFamilyOfType(-1) < 0;
 }
 
-LaneOutcome PanelIdentify(const void* building, const void* typeDescriptor, int type, LaneSample* sample)
+__declspec(noinline) LaneOutcome PanelIdentify(const void* building, const void* typeDescriptor, int type, LaneSample* sample)
 {
     __try { return Identify(building, typeDescriptor, type, sample); }
     __except (EXCEPTION_EXECUTE_HANDLER) { return LANE_UNREADABLE; }
 }
 
-bool PanelOfficeVehicles(const void* office, int type, const void** out, int limit, int* count)
+void PanelShareFleet(bool enabled)
+{
+    g_shareFleet = enabled;
+    g_fleetOffice = NULL;
+}
+
+// A disabled office panel or a bad load/yard must not suppress valid trips.
+// In that case read only the list and home flags before following vehicles.
+static __declspec(noinline) bool ReadOfficeVehicles(const void* office, int type, int* count, int* out)
 {
     const unsigned char* list;
     int listed = 0;
-    *count = 0;
+    *count = *out = 0;
     if (!ReadVector(office, PF_B_MACHINES_BEGIN, sizeof(void*), MACHINE_LIMIT, &list, &listed)) return false;
-    __try
+    for (int i = 0; i < listed; ++i)
     {
-        for (int i = 0; i < listed; ++i)
-        {
-            const void* vehicle = ((const void* const*)list)[i];
-            if (!vehicle || At<const void*>(vehicle, PF_V_PARENT) || At<const void*>(vehicle, PF_V_HOME) != office ||
-                (type == PF_RAIL_DISTRIBUTION && !IsLocomotive(vehicle))) continue;
-            if (*count >= limit) return false;
-            out[(*count)++] = vehicle;
-        }
+        const void* vehicle = ((const void* const*)list)[i];
+        if (!vehicle || At<const void*>(vehicle, PF_V_PARENT) || At<const void*>(vehicle, PF_V_HOME) != office ||
+            (type == PF_RAIL_DISTRIBUTION && !IsLocomotive(vehicle))) continue;
+        PanelVehicle& entry = g_fleet[(*count)++];
+        entry.vehicle = vehicle;
+        entry.home = At<const void*>(vehicle, PF_V_STANDS_IN) == office;
+        if (!entry.home) ++*out;
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     return true;
+}
+
+__declspec(noinline) LaneOutcome PanelTicketOffice(const void* office, const void* typeDescriptor, int type,
+                                                   LaneSample* sample, const PanelVehicle** vehicles,
+                                                   int* count, int* out, bool* loadsKnown)
+{
+    *vehicles = g_fleet;
+    *loadsKnown = office && g_fleetOffice == office && g_fleetDescriptor == typeDescriptor && g_sample.type == type;
+    g_fleetOffice = NULL;
+    if (*loadsKnown)
+    {
+        sample->type = type;
+        sample->serial = g_sample.serial;
+        sample->hasLevel = false;
+        sample->level = 0.0;
+        sample->qx = g_sample.qx;
+        sample->qz = g_sample.qz;
+        memcpy(sample->definition, g_sample.definition, sizeof(sample->definition));
+        *count = (int)g_sample.values[OFFICE_OUT].capacity;
+        *out = (int)g_sample.values[OFFICE_OUT].quantity;
+        return LANE_SAMPLED;
+    }
+    LaneOutcome outcome = PanelIdentify(office, typeDescriptor, type, sample);
+    if (outcome != LANE_SAMPLED) return outcome;
+    __try { return ReadOfficeVehicles(office, type, count, out) ? LANE_SAMPLED : LANE_UNREADABLE; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return LANE_UNREADABLE; }
 }
 
 bool PanelReadLoad(const void* vehicle, int officeType, PanelLoad* load)

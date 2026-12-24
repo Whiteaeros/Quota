@@ -705,4 +705,4 @@ The storage archive has its own file-count/line budgets so it cannot consume the
 | storage sidecar signature | design derived from proven building-general identity inputs | high as fail-closed policy, not a native identifier |
 | utility types excluded from generic stock | type-9 electricity and water/sewage helper mappings | high |
 
-Static disassembly artifacts (`storage-dispatch-branch.asm`, `storage-building-foundation.c`, `storage-panel-706ae0.c`, `storage-builder-1f0b70.c`, and `storage-vector-resize-201300.c`) were cross-checked directly against the game executable.
+Static evidence artifacts remain under `<local-workspace>`, including `storage-dispatch-branch.asm`, `storage-building-foundation.c`, `storage-panel-706ae0.c`, `storage-builder-1f0b70.c`, and `storage-vector-resize-201300.c`.

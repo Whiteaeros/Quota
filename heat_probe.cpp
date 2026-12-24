@@ -8,6 +8,8 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "stats_sample_range.h"
+#include "stats_index.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -33,7 +35,6 @@ struct HeatTrack
     LONG64 nonzero;
     LONG64 lastTick;
     int haveRange;
-    int used;
 };
 static HeatTrack g_track[HEATPROBE_TRACK_CAP];
 static volatile LONG64 g_trackOverflow = 0;
@@ -129,7 +130,7 @@ static LONG64 Rejection(RejectReason reason)
     return InterlockedCompareExchange64(&g_reject[reason], 0, 0);
 }
 
-static bool Readable(const void* pointer, size_t size)
+static bool RootReadable(const void* pointer, size_t size)
 {
     return pointer && g_host && g_host->readablePtr &&
         g_host->readablePtr(pointer, size) != 0;
@@ -143,7 +144,7 @@ static bool Finite(float value)
 static bool ReadName(const unsigned char* source, char* output, size_t capacity)
 {
     output[0] = 0;
-    if (!source || capacity < 2 || !Readable(source, capacity)) return false;
+    if (!source || capacity < 2 || !StatsSampleRange(source, capacity)) return false;
     size_t i = 0;
     for (; i + 1 < capacity; ++i)
     {
@@ -171,22 +172,24 @@ static bool Append(char* output, size_t capacity, const char* format, ...)
     return wrote >= 0;
 }
 
-static int TrackFind(void* building)
-{
-    for (int i = 0; i < HEATPROBE_TRACK_CAP; ++i)
-        if (g_track[i].used && g_track[i].building == building) return i;
-    return -1;
-}
+static StatsIndex<HEATPROBE_TRACK_CAP> g_trackIndex;
+static int g_trackCount;
 
-static int TrackClaim(LONG64 tick)
+// Slots fill in order. During a walk a refreshed slot cannot become stale,
+// so even under overflow we need only one pass for replacement candidates.
+static int TrackClaim(LONG64 tick, int& cursor)
 {
-    int stale = -1;
-    for (int i = 0; i < HEATPROBE_TRACK_CAP; ++i)
+    if (g_trackCount < HEATPROBE_TRACK_CAP) return g_trackCount++;
+    while (cursor < HEATPROBE_TRACK_CAP)
     {
-        if (!g_track[i].used) return i;
-        if (stale < 0 && g_track[i].lastTick < tick - 4096) stale = i;
+        int slot = cursor++;
+        if (g_track[slot].lastTick < tick - 4096)
+        {
+            g_trackIndex.erase(g_track[slot].building);
+            return slot;
+        }
     }
-    return stale;
+    return -1;
 }
 
 struct RecipeSet
@@ -211,7 +214,7 @@ static void ReadRecipes(const unsigned char* typeDesc, unsigned offset,
     RejectReason nameUnreadable = consumption ? REJ_CONS_NAME_UNREADABLE : REJ_PROD_NAME_UNREADABLE;
     RejectReason rateNonfinite = consumption ? REJ_CONS_RATE_NONFINITE : REJ_PROD_RATE_NONFINITE;
 
-    if (!Readable(typeDesc + offset, sizeof(void*) * 2)) { Reject(slots); return; }
+    if (!StatsSampleRange(typeDesc + offset, sizeof(void*) * 2)) { Reject(slots); return; }
     unsigned char* begin = *(unsigned char**)(typeDesc + offset);
     unsigned char* end = *(unsigned char**)(typeDesc + offset + sizeof(void*));
     if (!begin && !end) return;
@@ -222,7 +225,7 @@ static void ReadRecipes(const unsigned char* typeDesc, unsigned offset,
     if (!stride || ((b - a) % stride) != 0) { Reject(misaligned); return; }
     unsigned long long count = (b - a) / stride;
     if (count > g_config.recipeCountCap || count > 16) { Reject(overCap); return; }
-    if (count && !Readable(begin, (size_t)(b - a))) { Reject(arrayUnreadable); return; }
+    if (count && !StatsSampleRange(begin, (size_t)(b - a))) { Reject(arrayUnreadable); return; }
 
     output->text[0] = 0;
     Append(output->text, sizeof(output->text), "[");
@@ -275,7 +278,7 @@ static void ReadStorage(const unsigned char* building, const RecipeSet* consumpt
     memset(output, 0, sizeof(*output));
     strcpy_s(output->text, sizeof(output->text), "[]");
     unsigned offset = g_config.storageVectorOffset;
-    if (!Readable(building + offset, sizeof(void*) * 3))
+    if (!StatsSampleRange(building + offset, sizeof(void*) * 3))
     { Reject(REJ_STORAGE_SLOTS_UNREADABLE); return; }
     unsigned char* begin = *(unsigned char**)(building + offset);
     unsigned char* end = *(unsigned char**)(building + offset + sizeof(void*));
@@ -288,7 +291,7 @@ static void ReadStorage(const unsigned char* building, const RecipeSet* consumpt
     if (!stride || ((b - a) % stride) != 0) { Reject(REJ_STORAGE_MISALIGNED); return; }
     unsigned long long records = (b - a) / stride;
     if (records > g_config.storageRecordCap) { Reject(REJ_STORAGE_OVER_CAP); return; }
-    if (records && !Readable(begin, (size_t)(b - a)))
+    if (records && !StatsSampleRange(begin, (size_t)(b - a)))
     { Reject(REJ_STORAGE_ARRAY_UNREADABLE); return; }
 
     output->records = (int)records;
@@ -325,7 +328,7 @@ static void ReadStorage(const unsigned char* building, const RecipeSet* consumpt
         { Reject(REJ_STORAGE_ENTRY_OVER_CAP); continue; }
         if (totalEntries + entryCount > g_config.storageTotalEntryCap)
         { Reject(REJ_STORAGE_TOTAL_OVER_CAP); continue; }
-        if (entryCount && !Readable(entries, (size_t)(e1 - e0)))
+        if (entryCount && !StatsSampleRange(entries, (size_t)(e1 - e0)))
         { Reject(REJ_STORAGE_ENTRY_ARRAY_UNREADABLE); continue; }
         totalEntries += (unsigned)entryCount;
 
@@ -366,8 +369,8 @@ static void ReadStorage(const unsigned char* building, const RecipeSet* consumpt
 
 static int WorkerCount(const unsigned char* building)
 {
-    if (!Readable(building + g_config.workersBeginOffset, sizeof(void*)) ||
-        !Readable(building + g_config.workersEndOffset, sizeof(void*)))
+    if (!StatsSampleRange(building + g_config.workersBeginOffset, sizeof(void*)) ||
+        !StatsSampleRange(building + g_config.workersEndOffset, sizeof(void*)))
     { Reject(REJ_WORKER_SLOTS_UNREADABLE); return -1; }
     unsigned char* begin = *(unsigned char**)(building + g_config.workersBeginOffset);
     unsigned char* end = *(unsigned char**)(building + g_config.workersEndOffset);
@@ -438,12 +441,12 @@ static void LogRejects(LONG64 tick)
         Rejection(REJ_PANEL_TRACK_OVERFLOW));
 }
 
-static void Walk(void* game, LONG64 tick, bool report)
+static __declspec(noinline) void Walk(void* game, LONG64 tick, bool report)
 {
     if (!game) { Reject(REJ_GAME_NULL); return; }
     unsigned char* g = (unsigned char*)game;
-    if (!Readable(g + g_config.buildingsBeginOffset, sizeof(void*)) ||
-        !Readable(g + g_config.buildingsEndOffset, sizeof(void*)))
+    if (!RootReadable(g + g_config.buildingsBeginOffset, sizeof(void*)) ||
+        !RootReadable(g + g_config.buildingsEndOffset, sizeof(void*)))
     { Reject(REJ_VECTOR_SLOTS_UNREADABLE); return; }
     unsigned char** begin = *(unsigned char***)(g + g_config.buildingsBeginOffset);
     unsigned char** end = *(unsigned char***)(g + g_config.buildingsEndOffset);
@@ -453,20 +456,21 @@ static void Walk(void* game, LONG64 tick, bool report)
     if (((b - a) % sizeof(void*)) != 0) { Reject(REJ_VECTOR_MISALIGNED); return; }
     unsigned long long count = (b - a) / sizeof(void*);
     if (count > g_config.countCap) { Reject(REJ_VECTOR_OVER_CAP); return; }
-    if (count && !Readable(begin, (size_t)(b - a)))
+    if (count && !RootReadable(begin, (size_t)(b - a)))
     { Reject(REJ_VECTOR_ARRAY_UNREADABLE); return; }
 
     LONG64 type70 = 0, type71 = 0, type72 = 0, tracked = 0, unreadable = 0, details = 0;
     LONG64 currentOverOne = 0, everOverOne = 0;
+    int staleCursor = 0;
     for (unsigned long long i = 0; i < count; ++i)
     {
         unsigned char* building = begin[i];
         if (!building) { Reject(REJ_BUILDING_NULL); ++unreadable; continue; }
-        if (!Readable(building + g_config.buildingTypeDescOffset, sizeof(void*)))
+        if (!StatsSampleRange(building + g_config.buildingTypeDescOffset, sizeof(void*)))
         { Reject(REJ_TYPEDESC_SLOT_UNREADABLE); ++unreadable; continue; }
         unsigned char* typeDesc = *(unsigned char**)(building + g_config.buildingTypeDescOffset);
         if (!typeDesc) { Reject(REJ_TYPEDESC_NULL); ++unreadable; continue; }
-        if (!Readable(typeDesc + g_config.typeDescTypeOffset, sizeof(int)))
+        if (!StatsSampleRange(typeDesc + g_config.typeDescTypeOffset, sizeof(int)))
         { Reject(REJ_TYPE_UNREADABLE); ++unreadable; continue; }
         int type = *(int*)(typeDesc + g_config.typeDescTypeOffset);
         if (type == (int)g_config.heatSubstationType) { ++type71; continue; }
@@ -476,7 +480,7 @@ static void Walk(void* game, LONG64 tick, bool report)
 
         float factor = 0.0f;
         bool factorValid = false;
-        if (!Readable(building + g_config.factorOffset, sizeof(float)))
+        if (!StatsSampleRange(building + g_config.factorOffset, sizeof(float)))
             Reject(REJ_FACTOR_UNREADABLE);
         else
         {
@@ -490,10 +494,10 @@ static void Walk(void* game, LONG64 tick, bool report)
             }
         }
 
-        int slot = TrackFind(building);
+        int slot = g_trackIndex.find(building);
         if (slot < 0)
         {
-            slot = TrackClaim(tick);
+            slot = TrackClaim(tick, staleCursor);
             if (slot < 0)
             {
                 InterlockedIncrement64(&g_trackOverflow);
@@ -502,7 +506,7 @@ static void Walk(void* game, LONG64 tick, bool report)
             {
                 memset(&g_track[slot], 0, sizeof(g_track[slot]));
                 g_track[slot].building = building;
-                g_track[slot].used = 1;
+                g_trackIndex.put(building, slot);
             }
         }
         if (slot >= 0)
@@ -533,12 +537,12 @@ static void Walk(void* game, LONG64 tick, bool report)
         if (!ReadName(typeDesc + g_config.typeDescNameOffset, definition, sizeof(definition)))
         { Reject(REJ_DEFINITION_UNREADABLE); strcpy_s(definition, sizeof(definition), "?"); }
         int serial = -1;
-        if (!Readable(building + g_config.serializationIndexOffset, sizeof(int)))
+        if (!StatsSampleRange(building + g_config.serializationIndexOffset, sizeof(int)))
             Reject(REJ_SERIAL_UNREADABLE);
         else serial = *(int*)(building + g_config.serializationIndexOffset);
         int workers = WorkerCount(building);
         int workersMax = -1;
-        if (!Readable(typeDesc + g_config.workersMaxOffset, sizeof(int)))
+        if (!StatsSampleRange(typeDesc + g_config.workersMaxOffset, sizeof(int)))
             Reject(REJ_WORKERS_MAX_UNREADABLE);
         else
         {
@@ -614,12 +618,14 @@ bool HeatProbeInit(const TsmHost* host, const HeatProbeConfig* config)
     InterlockedExchange64(&g_panelType70, 0);
     g_panelSeenCount = 0;
     memset(g_panelSeen, 0, sizeof(g_panelSeen));
+    g_trackIndex.clear();
+    g_trackCount = 0;
     memset(g_track, 0, sizeof(g_track));
     for (int i = 0; i < REJ_COUNT; ++i) InterlockedExchange64(&g_reject[i], 0);
     return true;
 }
 
-void HeatProbeObserve(void* game, long long tick)
+__declspec(noinline) void HeatProbeObserve(void* game, long long tick)
 {
     if (!g_config.enabled || !g_host || InterlockedCompareExchange(&g_disabled, 0, 0)) return;
     LONG64 last = InterlockedCompareExchange64(&g_lastReportTick, 0, 0);
@@ -636,44 +642,49 @@ void HeatProbeObserve(void* game, long long tick)
     }
 }
 
-void HeatProbeObservePanel(void* windowPointer)
+static __declspec(noinline) void ObservePanelUnsafe(void* windowPointer)
+{
+    if (!windowPointer) { Reject(REJ_PANEL_WINDOW_NULL); return; }
+    unsigned char* window = (unsigned char*)windowPointer;
+    if (!StatsSampleRange(window + g_config.windowBuildingOffset, sizeof(void*)))
+    { Reject(REJ_PANEL_SUBJECT_UNREADABLE); return; }
+    unsigned char* building = *(unsigned char**)(window + g_config.windowBuildingOffset);
+    if (!building) { Reject(REJ_PANEL_BUILDING_NULL); return; }
+    if (!StatsSampleRange(building + g_config.buildingTypeDescOffset, sizeof(void*)))
+    { Reject(REJ_PANEL_TYPEDESC_UNREADABLE); return; }
+    unsigned char* typeDesc = *(unsigned char**)(building + g_config.buildingTypeDescOffset);
+    if (!typeDesc || !StatsSampleRange(typeDesc + g_config.typeDescTypeOffset, sizeof(int)))
+    { Reject(REJ_PANEL_TYPE_UNREADABLE); return; }
+    int type = *(int*)(typeDesc + g_config.typeDescTypeOffset);
+    if (type != (int)g_config.heatPlantType) return;
+    InterlockedIncrement64(&g_panelType70);
+    bool seen = false;
+    for (int i = 0; i < g_panelSeenCount; ++i)
+        if (g_panelSeen[i] == building) { seen = true; break; }
+    if (!seen)
+    {
+        if (g_panelSeenCount >= HEATPROBE_PANEL_SEEN_CAP)
+        { Reject(REJ_PANEL_TRACK_OVERFLOW); return; }
+        g_panelSeen[g_panelSeenCount++] = building;
+        char definition[HEATPROBE_NAME_CAP];
+        if (!ReadName(typeDesc + g_config.typeDescNameOffset, definition, sizeof(definition)))
+        { Reject(REJ_DEFINITION_UNREADABLE); strcpy_s(definition, sizeof(definition), "?"); }
+        int serial = -1;
+        if (!StatsSampleRange(building + g_config.serializationIndexOffset, sizeof(int)))
+            Reject(REJ_SERIAL_UNREADABLE);
+        else serial = *(int*)(building + g_config.serializationIndexOffset);
+        g_host->log("stats HEATPROBE panel existing_hook=0x7D74D0 type=70 def=\"%s\" serial=%d",
+                    definition, serial);
+    }
+}
+
+__declspec(noinline) void HeatProbeObservePanel(void* windowPointer)
 {
     if (!g_config.enabled || !g_host || InterlockedCompareExchange(&g_disabled, 0, 0)) return;
     InterlockedIncrement64(&g_panelHookCalls);
     __try
     {
-        if (!windowPointer) { Reject(REJ_PANEL_WINDOW_NULL); return; }
-        unsigned char* window = (unsigned char*)windowPointer;
-        if (!Readable(window + g_config.windowBuildingOffset, sizeof(void*)))
-        { Reject(REJ_PANEL_SUBJECT_UNREADABLE); return; }
-        unsigned char* building = *(unsigned char**)(window + g_config.windowBuildingOffset);
-        if (!building) { Reject(REJ_PANEL_BUILDING_NULL); return; }
-        if (!Readable(building + g_config.buildingTypeDescOffset, sizeof(void*)))
-        { Reject(REJ_PANEL_TYPEDESC_UNREADABLE); return; }
-        unsigned char* typeDesc = *(unsigned char**)(building + g_config.buildingTypeDescOffset);
-        if (!typeDesc || !Readable(typeDesc + g_config.typeDescTypeOffset, sizeof(int)))
-        { Reject(REJ_PANEL_TYPE_UNREADABLE); return; }
-        int type = *(int*)(typeDesc + g_config.typeDescTypeOffset);
-        if (type != (int)g_config.heatPlantType) return;
-        InterlockedIncrement64(&g_panelType70);
-        bool seen = false;
-        for (int i = 0; i < g_panelSeenCount; ++i)
-            if (g_panelSeen[i] == building) { seen = true; break; }
-        if (!seen)
-        {
-            if (g_panelSeenCount >= HEATPROBE_PANEL_SEEN_CAP)
-            { Reject(REJ_PANEL_TRACK_OVERFLOW); return; }
-            g_panelSeen[g_panelSeenCount++] = building;
-            char definition[HEATPROBE_NAME_CAP];
-            if (!ReadName(typeDesc + g_config.typeDescNameOffset, definition, sizeof(definition)))
-            { Reject(REJ_DEFINITION_UNREADABLE); strcpy_s(definition, sizeof(definition), "?"); }
-            int serial = -1;
-            if (!Readable(building + g_config.serializationIndexOffset, sizeof(int)))
-                Reject(REJ_SERIAL_UNREADABLE);
-            else serial = *(int*)(building + g_config.serializationIndexOffset);
-            g_host->log("stats HEATPROBE panel existing_hook=0x7D74D0 type=70 def=\"%s\" serial=%d",
-                        definition, serial);
-        }
+        ObservePanelUnsafe(windowPointer);
     }
     __except (g_host->faultFilter("stats HEATPROBE panel observation", GetExceptionInformation()))
     {

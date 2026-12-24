@@ -8,6 +8,7 @@
 
 #include "tsm_abi.h"
 #include "electricity_probe.h"
+#include "stats_sample_range.h"
 
 #define STORAGE_BEGIN_OFFSET 0x970
 #define STORAGE_END_OFFSET 0x978
@@ -67,12 +68,11 @@ void StatsElectricityProbeAbortFrame(void)
         InterlockedIncrement(&g_frame.sequence);
 }
 
-void StatsElectricityProbeObserve(void* buildingPointer, int logicalId, int generation,
-                                  long long tick)
+static __declspec(noinline) void ReadElectricity(void* buildingPointer, int logicalId,
+                                                int generation, long long tick)
 {
-    if (!g_host || !buildingPointer || logicalId <= 0 || generation < 0) return;
     BYTE* building = (BYTE*)buildingPointer;
-    if (!g_host->readablePtr(building + STORAGE_BEGIN_OFFSET, sizeof(BYTE*) * 3)) return;
+    if (!StatsSampleRange(building + STORAGE_BEGIN_OFFSET, sizeof(BYTE*) * 3)) return;
 
     BYTE* begin = *(BYTE**)(building + STORAGE_BEGIN_OFFSET);
     BYTE* end = *(BYTE**)(building + STORAGE_END_OFFSET);
@@ -83,7 +83,7 @@ void StatsElectricityProbeObserve(void* buildingPointer, int logicalId, int gene
     if ((!begin && (end || capacity)) || a > b || b > c ||
         ((b - a) % STORAGE_RECORD_STRIDE) != 0 ||
         (b - a) / STORAGE_RECORD_STRIDE > STORAGE_RECORD_LIMIT ||
-        (b > a && !g_host->readablePtr(begin, (size_t)(b - a))))
+        (b > a && !StatsSampleRange(begin, (size_t)(b - a))))
         return;
 
     StatsElectricityRawSample observed = {};
@@ -110,8 +110,18 @@ void StatsElectricityProbeObserve(void* buildingPointer, int logicalId, int gene
     }
     if (matches != 1) return;
     observed.valid = 1;
-    if (g_frame.count >= STATS_ELECTRICITY_PROBE_CAPACITY) return;
     g_frame.samples[g_frame.count++] = observed;
+}
+
+// Only commit a complete record. An unread optional diagnostic must never
+// discard a factory observation or make its accepted flow look incomplete.
+__declspec(noinline) void StatsElectricityProbeObserve(void* buildingPointer, int logicalId,
+                                                       int generation, long long tick)
+{
+    if (!g_host || !buildingPointer || logicalId <= 0 || generation < 0 ||
+        g_frame.count >= STATS_ELECTRICITY_PROBE_CAPACITY) return;
+    __try { ReadElectricity(buildingPointer, logicalId, generation, tick); }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
 int StatsElectricityProbeCopy(StatsElectricityRawSample* out, int capacity,

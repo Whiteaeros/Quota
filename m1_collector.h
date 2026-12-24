@@ -8,6 +8,7 @@
 
 #include "history_persistence.h"
 #include "history_binning.h"
+#include "stats_index.h"
 
 #define M1_RING_CAPACITY 1024
 #define M1_MAX_BUCKETS MAX_IDENTITIES
@@ -225,13 +226,19 @@ static volatile LONG64 g_m1EligibleSamples;
 static volatile LONG64 g_m1IntegratedTicks;
 static volatile LONG g_m1InvalidSamples;
 static volatile LONG g_m1WriterDisabled;
+// Simulation thread only. Buckets append in first-seen order until day/load
+// rollover. The durable key is (id, generation); pointer-only gaps go to the
+// first bucket for that address, just as in the original array walk.
 static M1Bucket g_m1Buckets[M1_MAX_BUCKETS];
+static int g_m1BucketCount;
+static StatsIndex<M1_MAX_BUCKETS> g_m1ByIdentity;
+static StatsIndex<M1_MAX_BUCKETS> g_m1ByBuilding;
 static int g_m1BucketYear = -1;
 static int g_m1BucketDay = -1;
 static int g_m1CurrentDayPartial = 1;
 // Factories that had a tick today nothing could be read from, before their bucket opened.
 #define M1_GAP_CAPACITY 64
-static const void* g_m1AcceptedGaps[M1_GAP_CAPACITY];
+static StatsIndex<M1_GAP_CAPACITY> g_m1AcceptedGaps;
 static int g_m1AcceptedGapCount; // past the capacity, every factory
 // A dispatch nothing was sampled in, on a day whose buckets are not open yet.
 static int g_m1LateGap;
@@ -623,6 +630,8 @@ static M1IdentityTable M1ReadIdentities(const char* path, M1Context* context)
                  M1ReadTableHeader(line, &declaredNext, &checked);
     if (valid) hash = M1IdentityLineHash(hash, line);
     static IdentityRecord records[MAX_IDENTITIES];
+    static StatsIndex<MAX_IDENTITIES> seenIds;
+    seenIds.clear();
     int count = 0;
     int maximum = 0;
     bool complete = false;
@@ -634,10 +643,10 @@ static M1IdentityTable M1ReadIdentities(const char* path, M1Context* context)
             break;
         }
         IdentityRecord record = {};
-        valid = count < MAX_IDENTITIES && M1ReadTableRow(line, &record);
-        for (int i = 0; valid && i < count; i++)
-            valid = records[i].logicalId != record.logicalId;
+        valid = count < MAX_IDENTITIES && M1ReadTableRow(line, &record) &&
+                seenIds.findKey(record.logicalId) < 0;
         if (!valid) break;
+        seenIds.putKey(record.logicalId, count);
         hash = M1IdentityLineHash(hash, line);
         record.used = 1;
         record.active = 1;
@@ -766,6 +775,18 @@ static void M1PublishContext(M1Context* context)
 
 static bool M1PushRow(const M1Bucket* bucket);
 
+static void M1ResetBuckets()
+{
+    // Unopened slots are already zero (static storage or a previous reset).
+    // Avoid clearing the whole multi-megabyte array at every midnight.
+    memset(g_m1Buckets, 0, g_m1BucketCount * sizeof(M1Bucket));
+    g_m1BucketCount = 0;
+    g_m1ByIdentity.clear();
+    g_m1ByBuilding.clear();
+    g_m1AcceptedGaps.clear();
+    g_m1AcceptedGapCount = 0;
+}
+
 static bool M1TryAdoptContext(LONG64 boundState, IdentityRecord* identities, int* nextLogicalId)
 {
     if (!boundState || boundState == g_m1ActiveLoadState) return boundState != 0;
@@ -777,21 +798,19 @@ static bool M1TryAdoptContext(LONG64 boundState, IdentityRecord* identities, int
         return false;
 
     if (g_m1ActiveLoadState)
-        for (int i = 0; i < M1_MAX_BUCKETS; i++)
-            if (g_m1Buckets[i].used)
-            {
-                g_m1Buckets[i].partial = 1;
-                M1PushRow(&g_m1Buckets[i]);
-            }
-    memset(identities, 0, sizeof(IdentityRecord) * MAX_IDENTITIES);
+        for (int i = 0; i < g_m1BucketCount; i++)
+        {
+            g_m1Buckets[i].partial = 1;
+            M1PushRow(&g_m1Buckets[i]);
+        }
     memcpy(identities, context.identities, sizeof(context.identities));
     *nextLogicalId = context.nextLogicalId;
     InterlockedExchange64(&g_m1ActiveLoadState, context.loadState);
     StatsRenderResetHistory(context.loadState);
     strcpy_s(g_m1ActiveFolder, sizeof(g_m1ActiveFolder), context.folder);
     strcpy_s(g_m1ActiveEpoch, sizeof(g_m1ActiveEpoch), context.epoch);
-    memset(g_m1Buckets, 0, sizeof(g_m1Buckets));
-    g_m1AcceptedGapCount = g_m1LateGap = 0;
+    M1ResetBuckets();
+    g_m1LateGap = 0;
     g_m1BucketYear = -1;
     g_m1BucketDay = -1;
     g_m1CurrentDayPartial = 1;
@@ -1043,9 +1062,8 @@ static void M1PrepareDay(int year, int day)
     }
     bool hadDay = g_m1BucketYear >= 0;
     if (hadDay)
-        for (int i = 0; i < M1_MAX_BUCKETS; i++)
-            if (g_m1Buckets[i].used) M1PushRow(&g_m1Buckets[i]);
-    memset(g_m1Buckets, 0, sizeof(g_m1Buckets));
+        for (int i = 0; i < g_m1BucketCount; i++) M1PushRow(&g_m1Buckets[i]);
+    M1ResetBuckets();
     g_m1AcceptedGapCount = g_m1LateGap && (g_m1LateGapYear < 0 ||
         (g_m1LateGapYear == year && g_m1LateGapDay == day)) ? M1_GAP_CAPACITY + 1 : 0;
     g_m1LateGap = 0;
@@ -1059,17 +1077,17 @@ static void M1PrepareDay(int year, int day)
 static void M1AcceptedGap(const void* building)
 {
     if (!g_m1ActiveLoadState || !building) return;
-    for (int i = 0; i < M1_MAX_BUCKETS; i++)
-        if (g_m1Buckets[i].used && g_m1Buckets[i].building == building)
-        {
-            g_m1Buckets[i].acceptedIncomplete = 1;
-            g_m1Buckets[i].acceptedOutputCount = g_m1Buckets[i].acceptedInputCount = 0;
-            return;
-        }
-    for (int i = 0; i < g_m1AcceptedGapCount && i < M1_GAP_CAPACITY; i++)
-        if (g_m1AcceptedGaps[i] == building) return;
-    if (g_m1AcceptedGapCount < M1_GAP_CAPACITY) g_m1AcceptedGaps[g_m1AcceptedGapCount] = building;
-    if (g_m1AcceptedGapCount <= M1_GAP_CAPACITY) g_m1AcceptedGapCount++;
+    int i = g_m1ByBuilding.find(building);
+    if (i >= 0)
+    {
+        g_m1Buckets[i].acceptedIncomplete = 1;
+        g_m1Buckets[i].acceptedOutputCount = g_m1Buckets[i].acceptedInputCount = 0;
+        return;
+    }
+    if (g_m1AcceptedGapCount > M1_GAP_CAPACITY || g_m1AcceptedGaps.find(building) >= 0) return;
+    if (g_m1AcceptedGapCount < M1_GAP_CAPACITY)
+        g_m1AcceptedGaps.put(building, g_m1AcceptedGapCount);
+    ++g_m1AcceptedGapCount;
 }
 
 // The same for every factory: nothing was accumulated this tick. The first dispatch of a
@@ -1085,54 +1103,54 @@ static void M1AcceptedGapAll(int year, int day)
         g_m1LateGapDay = day;
         if (dated) return;
     }
-    for (int i = 0; i < M1_MAX_BUCKETS; i++)
-        if (g_m1Buckets[i].used)
-        {
-            g_m1Buckets[i].acceptedIncomplete = 1;
-            g_m1Buckets[i].acceptedOutputCount = g_m1Buckets[i].acceptedInputCount = 0;
-        }
+    for (int i = 0; i < g_m1BucketCount; i++)
+    {
+        g_m1Buckets[i].acceptedIncomplete = 1;
+        g_m1Buckets[i].acceptedOutputCount = g_m1Buckets[i].acceptedInputCount = 0;
+    }
     g_m1AcceptedGapCount = M1_GAP_CAPACITY + 1;
 }
 
 static bool M1HadAcceptedGap(const void* building)
 {
-    if (g_m1AcceptedGapCount > M1_GAP_CAPACITY) return true;
-    for (int i = 0; i < g_m1AcceptedGapCount; i++)
-        if (g_m1AcceptedGaps[i] == building) return true;
-    return false;
+    return g_m1AcceptedGapCount > M1_GAP_CAPACITY || g_m1AcceptedGaps.find(building) >= 0;
+}
+
+static unsigned long long M1BucketKey(const FactorySample* sample)
+{
+    return ((unsigned long long)sample->logicalId << 32) | (unsigned)sample->generation;
 }
 
 static M1Bucket* M1FindBucket(const FactorySample* sample)
 {
-    for (int i = 0; i < M1_MAX_BUCKETS; i++)
-        if (g_m1Buckets[i].used && g_m1Buckets[i].logicalId == sample->logicalId &&
-            g_m1Buckets[i].generation == sample->generation) return &g_m1Buckets[i];
-    return NULL;
+    int i = g_m1ByIdentity.findKey(M1BucketKey(sample));
+    return i >= 0 ? &g_m1Buckets[i] : NULL;
 }
 
 static M1Bucket* M1BucketFor(const FactorySample* sample)
 {
     M1Bucket* existing = M1FindBucket(sample);
     if (existing) return existing;
-    for (int i = 0; i < M1_MAX_BUCKETS; i++)
-        if (!g_m1Buckets[i].used)
-        {
-            M1Bucket* bucket = &g_m1Buckets[i];
-            memset(bucket, 0, sizeof(*bucket));
-            bucket->used = 1;
-            bucket->building = sample->building;
-            bucket->acceptedIncomplete = M1HadAcceptedGap(sample->building) ? 1 : 0;
-            bucket->logicalId = sample->logicalId;
-            bucket->generation = sample->generation;
-            bucket->year = g_m1BucketYear;
-            bucket->day = g_m1BucketDay;
-            bucket->partial = g_m1CurrentDayPartial;
-            strcpy_s(bucket->definition, sizeof(bucket->definition), sample->definition);
-            return bucket;
-        }
-    InterlockedIncrement(&g_m1DroppedRows);
-    InterlockedIncrement(&g_m1PendingGap);
-    return NULL;
+    if (g_m1BucketCount == M1_MAX_BUCKETS)
+    {
+        InterlockedIncrement(&g_m1DroppedRows);
+        InterlockedIncrement(&g_m1PendingGap);
+        return NULL;
+    }
+    int i = g_m1BucketCount++;
+    M1Bucket* bucket = &g_m1Buckets[i];
+    bucket->used = 1;
+    bucket->building = sample->building;
+    bucket->acceptedIncomplete = M1HadAcceptedGap(sample->building) ? 1 : 0;
+    bucket->logicalId = sample->logicalId;
+    bucket->generation = sample->generation;
+    bucket->year = g_m1BucketYear;
+    bucket->day = g_m1BucketDay;
+    bucket->partial = g_m1CurrentDayPartial;
+    strcpy_s(bucket->definition, sizeof(bucket->definition), sample->definition);
+    g_m1ByIdentity.putKey(M1BucketKey(sample), i);
+    if (g_m1ByBuilding.find(sample->building) < 0) g_m1ByBuilding.put(sample->building, i);
+    return bucket;
 }
 
 static void M1AddMetric(M1MetricValue* values, int* count,

@@ -126,7 +126,7 @@ struct WaterHistoryHealth
     unsigned long long renderFaults;
 };
 
-// Init performs no game calls. readablePtr is the only game-memory read seam.
+// Init performs no game calls. The simulation-thread sampler guards its own reads with SEH.
 bool WaterHistoryInit(const TsmHost* host, const WaterHistoryConfig* config);
 void WaterHistorySetNativeDescriptors(void* water, void* usageWater);
 void WaterHistoryBeginDispatch(const WaterDispatchContext* context);

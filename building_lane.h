@@ -66,6 +66,10 @@ struct LaneSpec
     // Adds an event from the archive to `annex`. With `annex` NULL: is `row` an event of this lane?
     // Events come oldest first, and only those of days that are over in the save that was loaded.
     bool (*annexRow)(void* annex, const HistoryPersistenceRow* row);
+    // Only this prefix (up to the given limit) belongs in snapshots. The rest
+    // is simulation scratch, e.g. pending rows and source fingerprints.
+    size_t annexLimit;
+    size_t (*annexBytes)(const void* annex);
 };
 
 struct LaneDispatchContext
@@ -159,6 +163,7 @@ struct LaneEvent
 // Whose annex it is.
 struct LaneAnnexOwner
 {
+    size_t bytes;
     long long loadState;
     int logicalId;
     int generation;
@@ -205,6 +210,9 @@ void LaneObserveOther(BuildingLane* lane, void* building);
 void LaneRecordUnread(BuildingLane* lane, void* building, bool mine);
 void LaneEndDispatch(BuildingLane* lane);
 void LaneAbortDispatch(BuildingLane* lane);
+// Simulation thread only, between EndDispatch and the next BeginDispatch. Borrow
+// closed days without making a render snapshot; never retain the returned pointer.
+const LaneHistory* LanePublishedHistory(const BuildingLane* lane, const void* building, long long load);
 // The annex of a building observed on this dispatch, or NULL. After a change say so.
 void* LaneAnnex(BuildingLane* lane, void* building);
 void LaneAnnexChanged(BuildingLane* lane, void* building);
@@ -221,7 +229,7 @@ bool LaneAssociateSave(const TsmHost* host, const LaneSpec* spec, BuildingLane* 
 // Any thread. `out` is 30 KB: static storage, not the stack. Nothing is found while the last
 // dispatch had no settled context: what is published may be of the save before.
 bool LaneCopyBuilding(BuildingLane* lane, void* building, LaneRenderBuilding* out);
-// The annex alone, `size` bytes of it, under the same rule.
+// The visible annex prefix; `size` must match its limit. Returns the copied length in owner->bytes.
 bool LaneCopyAnnex(BuildingLane* lane, void* building, LaneAnnexOwner* owner, void* out, size_t size);
 // The buildings there is something to show of. Returns how many, at most `limit`.
 int LaneListBuildings(BuildingLane* lane, void** out, int limit);

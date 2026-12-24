@@ -79,9 +79,13 @@ class HeatHistorySourceContract(unittest.TestCase):
         self.assertNotIn("static Day* OpenDay", self.history)
         prepare = self.history[self.history.index("static bool PrepareDate") :]
         self.assertIn("if (g_series[i].used) CloseBucket(&g_series[i], forcePartial);", prepare)
-        self.assertIn("CloseBucket(&g_series[i], 1);\n                g_series[i].building = NULL;\n"
-                      "                g_series[i].gone = 1;", self.history)
-        self.assertIn("CloseBucket(&g_series[i], 1);\n            g_series[i].building = NULL", self.history)
+        retire = self.history.split("static void RetireSeries(int slot)", 1)[1].split("\n}", 1)[0]
+        self.assertLess(retire.index("CloseBucket(series, 1);"), retire.index("series->building = NULL;"))
+        self.assertIn("g_byAddress.erase(series->building, slot);", retire)
+        self.assertIn("series->gone = 1;", retire)
+        for handler in ("HeatHistoryObserveBuildingTypeChange", "HeatHistoryEndDispatch"):
+            body = self.history.split("void " + handler + "(", 1)[1].split("\n}", 1)[0]
+            self.assertIn("RetireSeries(i);", body)
 
     def test_epoch_is_part_of_dedup_with_calendar_first_order(self):
         self.assertIn("strcmp(series->days[i].epoch, day->epoch) == 0", self.history)

@@ -273,7 +273,7 @@ MUTATIONS = {
         ("    if (!g_config.context(&now) || !now.loadState || now.loadState != loadState) return;\n", ""),
     ], ("the_camera_asks_whose_building_it_is",)),
     "a_mark_is_overlooked": (WINDOW, [
-        (" ||\n        !Readable((unsigned char*)building + PF_B_DEMOLISHED, 1) || *((unsigned char*)building + PF_B_DEMOLISHED)) return;", ") return;"),
+        (" ||\n        *((unsigned char*)building + PF_B_DEMOLISHED)) return false;", ") return false;"),
     ], ("nobody_goes_to_what_is_being_pulled_down", "jobs_ignore_missing_or_demolished_destinations")),
     "old_heat_and_old_stops_are_shown": (WINDOW, [
         ("if (plant.loadState != g_context.loadState || plant.dayCount < 0 || plant.dayCount > HEAT_HISTORY_RENDER_DAYS) continue;", ""),
@@ -450,7 +450,7 @@ MUTATIONS = {
     ], ("a_click_on_a_row_goes_to_the_building",)),
     "the_camera_lies_on_the_ground": (WINDOW, [("    if (front[1] > -0.25f)\n", "    if (front[1] >= 0.0f && false)\n")],
         ("it_looks_down_on_a_building",)),
-    "a_building_is_taken_on_trust": (WINDOW, [("    if (at == end || !Readable(position,", "    if (!Readable(position,")],
+    "a_building_is_taken_on_trust": (WINDOW, [("    if (i == bytes / sizeof(void*) || !StatsSampleRange(position,", "    if (!StatsSampleRange(position,")],
         ("what_was_pulled_down_is_not_looked_into",)),
     "the_jump_has_no_switch": (WINDOW, [("    if (!g_config.clickToJump || !g_cameraKnown ||", "    if (!g_cameraKnown ||")],
         ("the_jump_can_be_switched_off",)),

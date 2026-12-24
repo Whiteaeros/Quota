@@ -14,6 +14,9 @@
 
 #include "tsm_abi.h"
 #include "stats_render.h"
+#include "stats_perf.h"
+#include "stats_sample_range.h"
+#include "stats_index.h"
 #include "stats_font_bounds.h"
 #include "stats_localization.h"
 #include "stats_wrap.h"
@@ -513,6 +516,7 @@ struct RenderFactorySnapshot
     volatile LONG sequence;
     int count;
     StatsRenderFactoryRef factories[STATS_RENDER_FACTORY_CAPACITY];
+    StatsIndex<STATS_RENDER_FACTORY_CAPACITY> byBuilding;
 };
 
 struct RenderDay
@@ -808,6 +812,9 @@ void StatsRenderPublishFactories(const StatsRenderFactoryRef* factories, int cou
     InterlockedIncrement(&slot->sequence);
     slot->count = count;
     if (count) memcpy(slot->factories, factories, sizeof(*factories) * count);
+    slot->byBuilding.clear();
+    // The earliest entry wins, just as in the former forward scan.
+    for (int i = count - 1; i >= 0; --i) slot->byBuilding.put(factories[i].building, i);
     MemoryBarrier();
     InterlockedIncrement(&slot->sequence);
     InterlockedExchange(&g_publishedFactorySnapshot, index);
@@ -1388,7 +1395,16 @@ static bool ResolveImport(DWORD rva, void** out)
     return true;
 }
 
-static bool GraphGlobalsReady(void)
+// These resources are mutable, so neither a page cache nor a one-time probe
+// is safe. Touch the word the old readability test covered under SEH.
+static bool DrawResourceReady(const void* p)
+{
+    if (!StatsSampleRange(p, sizeof(void*))) return false;
+    (void)*(const volatile ULONG_PTR*)p;
+    return true;
+}
+
+static __declspec(noinline) bool ProbeGraphGlobals(void)
 {
     if (InterlockedCompareExchange(&g_graphEnabled, 0, 0) < 0) return false;
 
@@ -1398,7 +1414,7 @@ static bool GraphGlobalsReady(void)
     for (size_t i = 0; i < sizeof(pointerGlobals) / sizeof(pointerGlobals[0]); i++)
     {
         void** slot = (void**)(g_exeBase + pointerGlobals[i]);
-        if (!Readable(slot, sizeof(*slot)) || !*slot || !Readable(*slot, sizeof(void*)))
+        if (!StatsSampleRange(slot, sizeof(*slot)) || !DrawResourceReady(*slot))
         {
             if (InterlockedCompareExchange(&g_graphUnavailableLogged, 1, 0) == 0)
                 g_host->log("stats M3 graph global exe+0x%X unavailable - native graph pending",
@@ -1409,17 +1425,24 @@ static bool GraphGlobalsReady(void)
 
     void* whiteTexture = *(void**)(g_exeBase + P_WHITE_TEXTURE);
     void** whiteVtable = *(void***)whiteTexture;
-    if (!Readable(whiteVtable, 0x70 + sizeof(void*)) || !whiteVtable[0x70 / 8] ||
-        !Readable(whiteVtable[0x70 / 8], 1))
+    if (!StatsSampleRange(whiteVtable, 0x70 + sizeof(void*)) || !whiteVtable[0x70 / 8] ||
+        !StatsSampleRange(whiteVtable[0x70 / 8], 1))
     {
         if (InterlockedCompareExchange(&g_graphUnavailableLogged, 1, 0) == 0)
             g_host->log("stats M3 white texture bind target unavailable - native graph pending");
         return false;
     }
 
+    (void)*(const volatile unsigned char*)whiteVtable[0x70 / 8];
     if (InterlockedCompareExchange(&g_graphEnabled, 1, 0) == 0)
         g_host->log("stats M3 native graph globals ready");
     return true;
+}
+
+static __declspec(noinline) bool GraphGlobalsReady(void)
+{
+    __try { return ProbeGraphGlobals(); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; } // not ready yet
 }
 
 static float LayoutFloat(DWORD rva)
@@ -1439,15 +1462,10 @@ static bool FindFactory(void* building, StatsRenderFactoryRef* result)
         int count = snapshot->count;
         if (count < 0 || count > STATS_RENDER_FACTORY_CAPACITY) continue;
 
-        bool found = false;
-        StatsRenderFactoryRef candidate = {};
-        for (int i = 0; i < count; i++)
-            if (snapshot->factories[i].building == building)
-            {
-                candidate = snapshot->factories[i];
-                found = true;
-                break;
-            }
+        const int at = snapshot->byBuilding.find(building);
+        const bool found = at >= 0 && at < count && snapshot->factories[at].building == building;
+        StatsRenderFactoryRef candidate;
+        if (found) candidate = snapshot->factories[at];
         MemoryBarrier();
         LONG after = InterlockedCompareExchange(&snapshot->sequence, 0, 0);
         if (before != after || (after & 1)) continue;
@@ -3158,14 +3176,20 @@ static bool DrawMomentaryControl(void* game, void* window, float x, float y,
     return SafeDrawExpandControl(game, window, x, y, initialCollapsed) != initialCollapsed;
 }
 
-static void* AxisFontOr(void* fallback)
+static __declspec(noinline) void* ProbeAxisFont(void* fallback)
 {
-    if (!Readable(g_exeBase + P_AXIS_FONT, sizeof(void*))) return fallback;
+    if (!StatsSampleRange(g_exeBase + P_AXIS_FONT, sizeof(void*))) return fallback;
     void* compactFont = *(void**)(g_exeBase + P_AXIS_FONT);
-    if (!compactFont || compactFont == fallback || !Readable(compactFont, sizeof(void*)) ||
-        !Readable(*(void**)compactFont, sizeof(void*)))
+    if (!compactFont || compactFont == fallback || !StatsSampleRange(compactFont, sizeof(void*)) ||
+        !DrawResourceReady(*(void**)compactFont))
         return fallback;
     return compactFont;
+}
+
+static __declspec(noinline) void* AxisFontOr(void* fallback)
+{
+    __try { return ProbeAxisFont(fallback); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return fallback; }
 }
 
 static void ComputeDateBounds(const ChartInteractionState* state,
@@ -3982,11 +4006,9 @@ bool StatsRenderDrawStorageHistory(void* game, void* windowPointer,
          building->spanBucketWidth < 0)))
         return RejectStorageChart(0x001, "arguments_or_snapshot_bounds");
     unsigned char* window = (unsigned char*)windowPointer;
-    if (!Readable(window + W_X, sizeof(float)) || !Readable(window + W_Y, sizeof(float)) ||
-        !Readable(window + W_OFFX, sizeof(float)) || !Readable(window + W_OFFY, sizeof(float)) ||
-        !Readable(window + W_BOTTOM, sizeof(float)) ||
-        !Readable(g_exeBase + P_DPI, sizeof(float)) ||
-        !Readable(g_exeBase + P_PANEL_FONT, sizeof(void*)))
+    if (!StatsSampleRange(window, W_BOTTOM + sizeof(float)) ||
+        !StatsSampleRange(g_exeBase + P_DPI, sizeof(float)) ||
+        !StatsSampleRange(g_exeBase + P_PANEL_FONT, sizeof(void*)))
         return RejectStorageChart(0x002, "window_or_layout_unreadable");
     float dpi = LayoutFloat(P_DPI);
     float bottom = *(float*)(window + W_BOTTOM);
@@ -4333,8 +4355,8 @@ static bool DrawMineSparkline(unsigned char* window, const MineRenderBuilding* b
                               void* font, float baseX, float dpi, const wchar_t* name,
                               const wchar_t* flowUnit)
 {
-    if (!Readable(window + W_Y, sizeof(float)) || !Readable(window + W_OFFY, sizeof(float)) ||
-        !Readable(window + W_WIDTH, sizeof(float))) return false;
+    if (!StatsSampleRange(window + W_Y, sizeof(float)) || !StatsSampleRange(window + W_OFFY, sizeof(float)) ||
+        !StatsSampleRange(window + W_WIDTH, sizeof(float))) return false;
     const float baseY = *(float*)(window + W_Y) + *(float*)(window + W_OFFY);
     float width = *(float*)(window + W_WIDTH);
     if (width == 0.0f) width = dpi * 665.0f; // before the frame pass
@@ -4412,10 +4434,9 @@ bool StatsRenderDrawMineHistory(void* game, void* windowPointer,
                       building->span.bucketWidth < 0)))
         return RejectMineChart(0x001, "arguments_or_snapshot_bounds");
     unsigned char* window = (unsigned char*)windowPointer;
-    if (!Readable(window + W_X, sizeof(float)) || !Readable(window + W_OFFX, sizeof(float)) ||
-        !Readable(window + W_BOTTOM, sizeof(float)) ||
-        !Readable(g_exeBase + P_DPI, sizeof(float)) ||
-        !Readable(g_exeBase + P_PANEL_FONT, sizeof(void*)))
+    if (!StatsSampleRange(window, W_BOTTOM + sizeof(float)) ||
+        !StatsSampleRange(g_exeBase + P_DPI, sizeof(float)) ||
+        !StatsSampleRange(g_exeBase + P_PANEL_FONT, sizeof(void*)))
         return RejectMineChart(0x002, "window_or_layout_unreadable");
     float dpi = LayoutFloat(P_DPI);
     float bottom = *(float*)(window + W_BOTTOM);
@@ -4706,9 +4727,9 @@ bool StatsRenderDrawMineHistory(void* game, void* windowPointer,
 // pass has not run yet reads a width of 0 and gets a cautious one.
 static bool WindowFrameX(unsigned char* window, float dpi, float* left, float* right)
 {
-    if (!Readable(window + W_X, sizeof(float))) return false;
+    if (!StatsSampleRange(window + W_X, sizeof(float))) return false;
     const float centre = *(float*)(window + W_X);
-    float width = Readable(window + W_WIDTH, sizeof(float)) ? *(float*)(window + W_WIDTH) : 0.0f;
+    float width = StatsSampleRange(window + W_WIDTH, sizeof(float)) ? *(float*)(window + W_WIDTH) : 0.0f;
     if (!_finite(width) || width <= dpi * 200.0f || width >= dpi * 3000.0f) width = dpi * 600.0f;
     *left = centre - width * 0.5f;
     *right = centre + width * 0.5f;
@@ -4740,8 +4761,8 @@ static float WindowTextRoom(unsigned char* window, float x, float dpi)
 // paint over the game world. Those windows must be truncated instead - fail closed.
 static bool StationWindowClips(unsigned char* window)
 {
-    if (!Readable(window + W_WINDOW_MODE, sizeof(int)) ||
-        !Readable(window + W_WINDOW_KIND, sizeof(int)))
+    if (!StatsSampleRange(window + W_WINDOW_MODE, sizeof(int)) ||
+        !StatsSampleRange(window + W_WINDOW_KIND, sizeof(int)))
         return false;
     int mode = *(volatile int*)(window + W_WINDOW_MODE);
     int kind = *(volatile int*)(window + W_WINDOW_KIND);
@@ -4757,7 +4778,7 @@ static bool StationWindowClips(unsigned char* window)
 // That is exactly what C3D_PANEL2D::Collision does (`mouseY -= panel+0x674C`).
 static float StationScrollPixels(unsigned char* window)
 {
-    if (!Readable(window + W_SCROLL_OFFSET, sizeof(float))) return 0.0f;
+    if (!StatsSampleRange(window + W_SCROLL_OFFSET, sizeof(float))) return 0.0f;
     float raw = *(volatile float*)(window + W_SCROLL_OFFSET);   // -2 * scrolledPixels
     if (!_finite(raw) || raw >= 0.0f) return 0.0f;              // 0 = not scrolled
     float pixels = raw * -0.5f;
@@ -4785,8 +4806,8 @@ static float StationCursorScroll(unsigned char* window, int* panelOkOut)
 {
     if (panelOkOut) *panelOkOut = 0;
     unsigned char* panel = g_exeBase + P_PANEL2D;
-    if (Readable(panel + PANEL2D_CLIP_ADD, sizeof(float)) &&
-        Readable(panel + PANEL2D_ZOOM, sizeof(float)))
+    if (StatsSampleRange(panel + PANEL2D_CLIP_ADD, sizeof(float)) &&
+        StatsSampleRange(panel + PANEL2D_ZOOM, sizeof(float)))
     {
         float add = *(volatile float*)(panel + PANEL2D_CLIP_ADD);
         float zoom = *(volatile float*)(panel + PANEL2D_ZOOM);
@@ -4808,7 +4829,7 @@ static float StationCursorScroll(unsigned char* window, int* panelOkOut)
     // Fallback only: the panel field was unreadable. Use the window's own scroll,
     // and only when the game actually clips this window (otherwise the shader is
     // not translating our lanes at all and neither should we translate the cursor).
-    if (!StationWindowClips(window) || !Readable(window + W_CLIP_ENABLE, 1) ||
+    if (!StationWindowClips(window) || !StatsSampleRange(window + W_CLIP_ENABLE, 1) ||
         *(volatile unsigned char*)(window + W_CLIP_ENABLE) == 0)
         return 0.0f;
     return StationScrollPixels(window);
@@ -4842,8 +4863,8 @@ static float StationCursorScroll(unsigned char* window, int* panelOkOut)
 static void TooltipClampBand(unsigned char* window, float dpi, float scrollPixels,
                              float* topInOut, float* bottomInOut)
 {
-    if (!Readable(window + W_OFFY_FRAME, sizeof(float)) ||
-        !Readable(window + W_Y, sizeof(float)))
+    if (!StatsSampleRange(window + W_OFFY_FRAME, sizeof(float)) ||
+        !StatsSampleRange(window + W_Y, sizeof(float)))
         return;
     float frameTop = *(float*)(window + W_Y) + *(float*)(window + W_OFFY_FRAME);
     if (!_finite(frameTop)) return;
@@ -4851,13 +4872,13 @@ static void TooltipClampBand(unsigned char* window, float dpi, float scrollPixel
     // The drawn height (+0x61C), then the ceiling it is folded against (+0x628) as
     // a fallback. Never +0x250.
     float height = 0.0f;
-    if (Readable(window + W_FRAME_HEIGHT, sizeof(float)))
+    if (StatsSampleRange(window + W_FRAME_HEIGHT, sizeof(float)))
     {
         float candidate = *(float*)(window + W_FRAME_HEIGHT);
         if (_finite(candidate) && candidate >= dpi * 100.0f && candidate <= 16384.0f)
             height = candidate;
     }
-    if (height <= 0.0f && Readable(window + W_FRAME_MAX, sizeof(float)))
+    if (height <= 0.0f && StatsSampleRange(window + W_FRAME_MAX, sizeof(float)))
     {
         float candidate = *(float*)(window + W_FRAME_MAX);
         if (_finite(candidate) && candidate >= dpi * 100.0f && candidate <= 16384.0f)
@@ -4900,9 +4921,9 @@ static bool StationTraceOnce(int logicalId)
 static bool StationFrameBottom(unsigned char* window, float dpi, float growBase,
                                float* frameBottomOut, float* heightOut, float* maxOut)
 {
-    if (!Readable(window + W_OFFY_FRAME, sizeof(float)) ||
-        !Readable(window + W_FRAME_HEIGHT, sizeof(float)) ||
-        !Readable(window + W_FRAME_MAX, sizeof(float)))
+    if (!StatsSampleRange(window + W_OFFY_FRAME, sizeof(float)) ||
+        !StatsSampleRange(window + W_FRAME_HEIGHT, sizeof(float)) ||
+        !StatsSampleRange(window + W_FRAME_MAX, sizeof(float)))
         return false;
     float frameTop = *(float*)(window + W_Y) + *(float*)(window + W_OFFY_FRAME);
     float height = *(float*)(window + W_FRAME_HEIGHT);
@@ -4957,7 +4978,7 @@ static float StationMaxBottom(unsigned char* window, float growBase, float dpi)
     }
     // The render target is the outer bound in the same pixel space (RESOLUTIONY is
     // what CreateWindowExW was given and what SetClipping is reset to).
-    if (Readable(g_exeBase + P_SCREEN_HEIGHT, sizeof(int)))
+    if (StatsSampleRange(g_exeBase + P_SCREEN_HEIGHT, sizeof(int)))
     {
         float screenHeight = (float)*(int*)(g_exeBase + P_SCREEN_HEIGHT);
         if (screenHeight > 240.0f && screenHeight < 16384.0f &&
@@ -6113,8 +6134,8 @@ static bool TooltipTopLayerBarrier(unsigned char* window, int domain)
         InterlockedIncrement(&g_ttBarrierSkipped[domain]);
         return false;
     }
-    if (!window || !Readable(window + W_MEASURE_TICKS, sizeof(int)) ||
-        !Readable(window + W_WINDOW_KIND, sizeof(int)))
+    if (!window || !StatsSampleRange(window + W_MEASURE_TICKS, sizeof(int)) ||
+        !StatsSampleRange(window + W_WINDOW_KIND, sizeof(int)))
     {
         InterlockedIncrement(&g_ttBarrierSkipped[domain]);
         if (InterlockedCompareExchange(&g_barrierUnreadableLogged[domain], 1, 0) == 0)
@@ -6160,10 +6181,10 @@ static bool TooltipMeasureArmed(void* font)
     if (state != 0) return state > 0;
 
     bool ok = false;
-    if (g_calcRectExpected && font && Readable(font, sizeof(void*)))
+    if (g_calcRectExpected && font && StatsSampleRange(font, sizeof(void*)))
     {
         void** vtable = *(void***)font;
-        if (Readable(vtable, 11 * sizeof(void*)) && vtable[10] == g_calcRectExpected)
+        if (StatsSampleRange(vtable, 11 * sizeof(void*)) && vtable[10] == g_calcRectExpected)
         {
             g_calcRectNoArg = (t_CalcRectLeftUnicodeNoArg)vtable[10];
             ok = true;
@@ -6599,7 +6620,7 @@ static void TooltipEndFrame(unsigned char* window, float dpi, void* font,
                             float contentBottom, float scrollPixels)
 {
     if (!g_ttHave || !g_frameCursorValid || !g_ttFrameEnabled || !font) return;
-    if (!Readable(window + W_X, sizeof(float)) || !Readable(window + W_Y, sizeof(float)))
+    if (!StatsSampleRange(window + W_X, sizeof(float)) || !StatsSampleRange(window + W_Y, sizeof(float)))
         return;
     float panelY = *(float*)(window + W_Y);
     if (!_finite(panelY)) return;
@@ -6607,7 +6628,7 @@ static void TooltipEndFrame(unsigned char* window, float dpi, void* font,
     float panelLeft = 0.0f, panelRight = 0.0f;
     if (!WindowFrameX(window, dpi, &panelLeft, &panelRight)) return;
     if (panelLeft < 0.0f) panelLeft = 0.0f;
-    if (Readable(g_exeBase + P_SCREEN_WIDTH, sizeof(int)))
+    if (StatsSampleRange(g_exeBase + P_SCREEN_WIDTH, sizeof(int)))
     {
         const float screenWidth = (float)*(int*)(g_exeBase + P_SCREEN_WIDTH);
         if (screenWidth > 320.0f && screenWidth < 16384.0f && panelRight > screenWidth)
@@ -6637,7 +6658,7 @@ static void TooltipEndFrame(unsigned char* window, float dpi, void* font,
     // still the authoritative (and narrower) visible clamp, so the "box pushed above
     // the scissor, only the text survives" defect stays fixed.
     float panelBottom = panelY + dpi * 900.0f;
-    if (Readable(g_exeBase + P_SCREEN_HEIGHT, sizeof(int)))
+    if (StatsSampleRange(g_exeBase + P_SCREEN_HEIGHT, sizeof(int)))
     {
         float screenHeight = (float)*(int*)(g_exeBase + P_SCREEN_HEIGHT);
         float scrollAdjust = _finite(scrollPixels) ? scrollPixels : 0.0f;
@@ -6663,13 +6684,13 @@ static void TooltipEndFrame(unsigned char* window, float dpi, void* font,
                     "frame_h(+0x61C)=%.0f frame_max(+0x628)=%.0f "
                     "content_bottom(+0x250)=%.0f scroll=%.0f band=(%.0f,%.0f)",
                     g_ttDomain, (double)panelLeft, (double)panelRight, (double)panelY,
-                    Readable(window + W_OFFY_FRAME, sizeof(float))
+                    StatsSampleRange(window + W_OFFY_FRAME, sizeof(float))
                         ? (double)*(float*)(window + W_OFFY_FRAME) : -1.0,
-                    Readable(window + W_FRAME_HEIGHT, sizeof(float))
+                    StatsSampleRange(window + W_FRAME_HEIGHT, sizeof(float))
                         ? (double)*(float*)(window + W_FRAME_HEIGHT) : -1.0,
-                    Readable(window + W_FRAME_MAX, sizeof(float))
+                    StatsSampleRange(window + W_FRAME_MAX, sizeof(float))
                         ? (double)*(float*)(window + W_FRAME_MAX) : -1.0,
-                    Readable(window + W_BOTTOM, sizeof(float))
+                    StatsSampleRange(window + W_BOTTOM, sizeof(float))
                         ? (double)*(float*)(window + W_BOTTOM) : -1.0,
                     (double)scrollPixels, (double)bandTop, (double)panelBottom);
     if (!_finite(panelBottom) || panelBottom - bandTop < dpi * 60.0f) return;
@@ -6721,9 +6742,9 @@ static void TooltipProbe(const char* tag, unsigned char* window, int domain,
     // (boxes>0 ran=0 skipped>0), or everything ran and it is a layering problem
     // (boxes>0 ran>0). measure/kind is the game's own really-render predicate
     // (really = !(+0x5F4 != 0 && +0x34 != 9)) read at the moment we would composite.
-    int measureTicks = window && Readable(window + W_MEASURE_TICKS, sizeof(int))
+    int measureTicks = window && StatsSampleRange(window + W_MEASURE_TICKS, sizeof(int))
         ? *(volatile int*)(window + W_MEASURE_TICKS) : -1;
-    int windowKind = window && Readable(window + W_WINDOW_KIND, sizeof(int))
+    int windowKind = window && StatsSampleRange(window + W_WINDOW_KIND, sizeof(int))
         ? *(volatile int*)(window + W_WINDOW_KIND) : -1;
     g_host->log("stats %s tooltip hover probe id=%d cursor_ok=%d raw=(%.0f,%.0f) "
                 "adj=(%.0f,%.0f) scroll_px=%.0f panel_ok=%d "
@@ -6759,11 +6780,9 @@ bool StatsRenderDrawStationHistory(void* game, void* windowPointer,
          building->spanBucketWidth < 0)))
         return RejectStationChart(0x001, "arguments_or_snapshot_bounds");
     unsigned char* window = (unsigned char*)windowPointer;
-    if (!Readable(window + W_X, sizeof(float)) || !Readable(window + W_Y, sizeof(float)) ||
-        !Readable(window + W_OFFX, sizeof(float)) || !Readable(window + W_OFFY, sizeof(float)) ||
-        !Readable(window + W_BOTTOM, sizeof(float)) ||
-        !Readable(g_exeBase + P_DPI, sizeof(float)) ||
-        !Readable(g_exeBase + P_PANEL_FONT, sizeof(void*)))
+    if (!StatsSampleRange(window, W_BOTTOM + sizeof(float)) ||
+        !StatsSampleRange(g_exeBase + P_DPI, sizeof(float)) ||
+        !StatsSampleRange(g_exeBase + P_PANEL_FONT, sizeof(void*)))
         return RejectStationChart(0x002, "window_or_layout_unreadable");
     float dpi = LayoutFloat(P_DPI);
     float bottom = *(float*)(window + W_BOTTOM);
@@ -6865,16 +6884,16 @@ bool StatsRenderDrawStationHistory(void* game, void* windowPointer,
                     "off_y=%.0f vanilla_bottom=%.0f frame_ok=%d frame_h=%.0f "
                     "frame_max=%.0f frame_bottom=%.0f max_bottom=%.0f budget=%.0f",
                     building->logicalId,
-                    Readable(window + W_WINDOW_KIND, sizeof(int))
+                    StatsSampleRange(window + W_WINDOW_KIND, sizeof(int))
                         ? *(int*)(window + W_WINDOW_KIND) : -1,
-                    Readable(window + W_WINDOW_MODE, sizeof(int))
+                    StatsSampleRange(window + W_WINDOW_MODE, sizeof(int))
                         ? *(int*)(window + W_WINDOW_MODE) : -1,
                     StationWindowClips(window) ? 1 : 0,
-                    Readable(window + W_CLIP_ENABLE, 1)
+                    StatsSampleRange(window + W_CLIP_ENABLE, 1)
                         ? (int)*(unsigned char*)(window + W_CLIP_ENABLE) : -1,
                     (double)StationScrollPixels(window),
                     (double)dpi,
-                    Readable(g_exeBase + P_SCREEN_HEIGHT, sizeof(int))
+                    StatsSampleRange(g_exeBase + P_SCREEN_HEIGHT, sizeof(int))
                         ? *(int*)(g_exeBase + P_SCREEN_HEIGHT) : 0,
                     (double)*(float*)(window + W_Y), (double)*(float*)(window + W_OFFY),
                     (double)bottom, frameOk ? 1 : 0, (double)frameHeight,
@@ -7289,7 +7308,23 @@ static volatile LONG g_subjectTraceKey[SUBJECT_TRACE_SLOTS];
 // draw. Whoever else gets to that call leaves it alone.
 static void* g_builderDrewWindow;
 
-void StatsRenderNoteWindowSubject(const char* tag, void* windowPointer)
+static __declspec(noinline) void ReadWindowSubject(unsigned char* window, int& type, int& subtype,
+                                                    int& hidden, int& kind, int& mode)
+{
+    if (!StatsSampleRange(window, W_WINDOW_MODE + sizeof(int))) return;
+    hidden = window[W_HIDDEN];
+    kind = *(int*)(window + W_WINDOW_KIND);
+    mode = *(int*)(window + W_WINDOW_MODE);
+    // A window with no building subject is still worth a line (type stays -1).
+    unsigned char* building = *(unsigned char**)(window + W_BUILDING);
+    if (!StatsSampleRange(building, B_TYPEDESC + sizeof(void*))) return;
+    unsigned char* typeDesc = *(unsigned char**)(building + B_TYPEDESC);
+    if (!StatsSampleRange(typeDesc, T_BUILDING_SUBTYPE + sizeof(int))) return;
+    type = *(int*)(typeDesc + T_BUILDING_TYPE);
+    subtype = *(int*)(typeDesc + T_BUILDING_SUBTYPE);
+}
+
+__declspec(noinline) void StatsRenderNoteWindowSubject(const char* tag, void* windowPointer)
 {
     if (tag && strcmp(tag, "window") != 0) g_builderDrewWindow = windowPointer;
     // Steady-state cost on the shared per-window path is ONE atomic load: once the
@@ -7299,31 +7334,7 @@ void StatsRenderNoteWindowSubject(const char* tag, void* windowPointer)
 
     unsigned char* window = (unsigned char*)windowPointer;
     int type = -1, subtype = -1, hidden = -1, kind = -1, mode = -1;
-    __try
-    {
-        if (Readable(window + W_HIDDEN, 1))
-            hidden = (int)*(unsigned char*)(window + W_HIDDEN);
-        if (Readable(window + W_WINDOW_KIND, sizeof(int)))
-            kind = *(int*)(window + W_WINDOW_KIND);
-        if (Readable(window + W_WINDOW_MODE, sizeof(int)))
-            mode = *(int*)(window + W_WINDOW_MODE);
-        // A window with no building subject is still worth a line (type stays -1):
-        // "a panel opened but it is not a building panel" is a real answer.
-        if (Readable(window + W_BUILDING, sizeof(void*)))
-        {
-            unsigned char* building = *(unsigned char**)(window + W_BUILDING);
-            if (building && Readable(building + B_TYPEDESC, sizeof(void*)))
-            {
-                unsigned char* typeDesc = *(unsigned char**)(building + B_TYPEDESC);
-                if (typeDesc && Readable(typeDesc + T_BUILDING_TYPE, sizeof(int)))
-                {
-                    type = *(int*)(typeDesc + T_BUILDING_TYPE);
-                    if (Readable(typeDesc + T_BUILDING_SUBTYPE, sizeof(int)))
-                        subtype = *(int*)(typeDesc + T_BUILDING_SUBTYPE);
-                }
-            }
-        }
-    }
+    __try { ReadWindowSubject(window, type, subtype, hidden, kind, mode); }
     __except (g_host->faultFilter("stats panel subject trace", GetExceptionInformation()))
     {
         return;   // diagnostic only: never disable a render lane over it
@@ -7507,7 +7518,7 @@ static void DrawFullChartInteractionProbe(void* game, unsigned char* window,
                                             long long durableEnd,
                                           void* font, float baseX, float dpi)
 {
-    if (!Readable(window + W_BOTTOM, sizeof(float))) return;
+    if (!StatsSampleRange(window + W_BOTTOM, sizeof(float))) return;
     ChartInteractionState* state = FindChartInteraction(factory->loadState,
         factory->logicalId, factory->generation, 1);
     if (!state) return;
@@ -8028,10 +8039,8 @@ static float DrawUtilityPanel(void* game, void* window, const UtilityPanel* pane
 struct UtilityWindow { void* font; float dpi, baseX, baseY, bottom; };
 static bool ReadUtilityWindow(unsigned char* window, UtilityWindow* out)
 {
-    if (!Readable(window + W_X, sizeof(float)) || !Readable(window + W_Y, sizeof(float)) ||
-        !Readable(window + W_OFFX, sizeof(float)) || !Readable(window + W_OFFY, sizeof(float)) ||
-        !Readable(window + W_BOTTOM, sizeof(float)) || !Readable(g_exeBase + P_DPI, sizeof(float)) ||
-        !Readable(g_exeBase + P_PANEL_FONT, sizeof(void*))) return false;
+    if (!StatsSampleRange(window, W_BOTTOM + sizeof(float)) || !StatsSampleRange(g_exeBase + P_DPI, sizeof(float)) ||
+        !StatsSampleRange(g_exeBase + P_PANEL_FONT, sizeof(void*))) return false;
     out->font = *(void**)(g_exeBase + P_PANEL_FONT);
     out->dpi = LayoutFloat(P_DPI);
     out->baseX = *(float*)(window + W_X) + *(float*)(window + W_OFFX);
@@ -8042,16 +8051,23 @@ static bool ReadUtilityWindow(unsigned char* window, UtilityWindow* out)
 }
 
 // The building a visible window shows if its primary type is between `low` and `high`.
-static unsigned char* WindowBuilding(unsigned char* window, int low, int high, int* type)
+static __declspec(noinline) unsigned char* ProbeWindowBuilding(unsigned char* window, int low, int high, int* type)
 {
-    if (!Readable(window + W_HIDDEN, 1) || *(char*)(window + W_HIDDEN) != 0 ||
-        !Readable(window + W_BUILDING, sizeof(void*))) return NULL;
+    if (!StatsSampleRange(window, W_BUILDING + sizeof(void*)) || window[W_HIDDEN]) return NULL;
     unsigned char* building = *(unsigned char**)(window + W_BUILDING);
-    if (!building || !Readable(building + B_TYPEDESC, sizeof(void*))) return NULL;
+    if (!StatsSampleRange(building, B_TYPEDESC + sizeof(void*))) return NULL;
     unsigned char* typeDesc = *(unsigned char**)(building + B_TYPEDESC);
-    if (!typeDesc || !Readable(typeDesc + T_BUILDING_TYPE, sizeof(int))) return NULL;
+    if (!StatsSampleRange(typeDesc, T_BUILDING_TYPE + sizeof(int))) return NULL;
     *type = *(int*)(typeDesc + T_BUILDING_TYPE);
     return *type >= low && *type <= high ? building : NULL;
+}
+
+// A stale subject skips this window, not every panel using the factory builder.
+// Keep the loads in a separate frame so none can move ahead of __try.
+static __declspec(noinline) unsigned char* WindowBuilding(unsigned char* window, int low, int high, int* type)
+{
+    __try { return ProbeWindowBuilding(window, low, high, type); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }
 }
 
 static void GrowWindow(unsigned char* window, float bottom, float newBottom, float maximum = 1200.0f)
@@ -8110,7 +8126,7 @@ static FuelRunway HeatFuelRunway(const HeatRenderBuilding* history)
     return runway;
 }
 
-static void DrawHeatHistory(void* game, unsigned char* window)
+static __declspec(noinline) void DrawHeatHistory(void* game, unsigned char* window)
 {
     if (!g_statsRuntimeFeatures.heatRender || HeatHistoryCanaryTripped()) return;
     int type = 0;
@@ -8161,7 +8177,7 @@ static void DrawHeatHistory(void* game, unsigned char* window)
     for (int i = 0; i < allCount; ++i)
         if (g_utilitySeriesScratch[0][i].present && g_utilitySeriesScratch[0][i].quantity > compactMaximum)
             compactMaximum = g_utilitySeriesScratch[0][i].quantity;
-    float width = Readable(window + W_WIDTH, sizeof(float)) ? *(float*)(window + W_WIDTH) : 0.0f;
+    float width = StatsSampleRange(window + W_WIDTH, sizeof(float)) ? *(float*)(window + W_WIDTH) : 0.0f;
     float right = _finite(width) && width > dpi * 200.0f && width < dpi * 3000.0f
         ? view.baseX + width - dpi * 130.0f : view.baseX + dpi * 552.0f;
     float plotWidth = dpi * 130.0f;
@@ -8253,7 +8269,7 @@ static int FillWaterFrame(const void* source, bool span, int frame, RenderDay* c
 
 // Everything goes below the game's own rows. Nothing is drawn beside them: a treatment plant's
 // window has rows there that a factory's does not.
-static void DrawWaterHistory(void* game, unsigned char* window)
+static __declspec(noinline) void DrawWaterHistory(void* game, unsigned char* window)
 {
     if (!g_statsRuntimeFeatures.water || !g_statsRuntimeFeatures.fullChart) return;
     int type = 0;
@@ -9079,7 +9095,7 @@ static void EmptyTargetsTooltip(int family, void* building)
 }
 
 // Below the game's own rows, whatever the building.
-static void DrawFamilyPanel(void* game, unsigned char* window, int family, unsigned char* building, int type)
+static __declspec(noinline) void DrawFamilyPanel(void* game, unsigned char* window, int family, unsigned char* building, int type)
 {
     UtilityWindow view;
     if (!g_statsRuntimeFeatures.fullChart || !ReadUtilityWindow(window, &view)) return;
@@ -9185,7 +9201,7 @@ static void DrawFamilyPanel(void* game, unsigned char* window, int family, unsig
 
 // A fault costs this family its panel until the next start, and nobody else anything. `building`
 // is NULL for a power plant's window, which nobody has looked into yet.
-static void DrawFamilyGuarded(void* game, unsigned char* window, int family, unsigned char* building, int type)
+static __declspec(noinline) void DrawFamilyGuarded(void* game, unsigned char* window, int family, unsigned char* building, int type)
 {
     if (InterlockedCompareExchange(&g_familyRenderEnabled[family], 0, 0) <= 0 ||
         !StatsRenderClaimRenderThread()) return;
@@ -9216,28 +9232,39 @@ static volatile LONG g_universalHook; // 1 in place, -1 refused or stood down af
 
 // The building whose own page this window shows, if a builder for its type ran. These are the
 // renderer's own tests, in its order.
-static unsigned char* PanelBuilding(unsigned char* window, int* family, int* type)
+static __declspec(noinline) unsigned char* ProbePanelBuilding(unsigned char* window, int* type)
 {
-    if (!Readable(window, W_FRAME_MAX + sizeof(float)) || *(window + W_CLOSING) || *(window + W_HIDDEN) ||
+    if (!StatsSampleRange(window, W_FRAME_MAX + sizeof(float)) || *(window + W_CLOSING) || *(window + W_HIDDEN) ||
         *(int*)(window + W_WINDOW_KIND) != 0 || *(int*)(window + W_SUBJECT_KIND) != 0 ||
         *(int*)(window + W_PAGE) != 0) return NULL;
     unsigned char* building = *(unsigned char**)(window + W_BUILDING);
-    if (!Readable(building, PF_B_INACTIVE + 1) || !(*(float*)(building + B_COMPLETION) >= 1.0f) ||
+    if (!StatsSampleRange(building, PF_B_INACTIVE + 1) || !(*(float*)(building + B_COMPLETION) >= 1.0f) ||
         *(void**)(building + PF_B_REBUILD_JOB) || *(building + PF_B_INACTIVE) ||
         *(building + PF_B_DEMOLISHED)) return NULL;
     unsigned char* typeDesc = *(unsigned char**)(building + B_TYPEDESC);
-    if (!Readable(typeDesc, T_BUILDING_TYPE + sizeof(int))) return NULL;
+    if (!StatsSampleRange(typeDesc, T_BUILDING_TYPE + sizeof(int))) return NULL;
     *type = *(int*)(typeDesc + T_BUILDING_TYPE);
+    return building;
+}
+
+static __declspec(noinline) unsigned char* PanelBuilding(unsigned char* window, int* family, int* type)
+{
+    unsigned char* building;
+    __try { building = ProbePanelBuilding(window, type); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }
+    if (!building) return NULL;
     *family = PanelFamilyOfType(*type);
     // Power plants have the factory builder, and the hook on that has drawn them.
     return *family >= 0 && *family != PANEL_FAMILY_POWER ? building : NULL;
 }
 
-static void DrawUniversalPanel(void* game, void* window)
+static __declspec(noinline) void DrawUniversalPanel(void* game, void* window)
 {
     void* drawn = g_builderDrewWindow;
     g_builderDrewWindow = NULL;
-    if (!window || !game || drawn == window || InterlockedCompareExchange(&g_universalHook, 0, 0) <= 0) return;
+    // A naturally aligned LONG read is atomic on x64. This gate tests only
+    // the flag; install and stand-down still publish with InterlockedExchange.
+    if (!window || !game || drawn == window || g_universalHook <= 0) return;
     int family = -1, type = 0;
     unsigned char* building = NULL;
     __try
@@ -9251,7 +9278,11 @@ static void DrawUniversalPanel(void* game, void* window)
         return;
     }
     if (building && PanelFamilyLane(family))
+    {
+        const auto start = StatsPerfNow();
         DrawFamilyGuarded(game, (unsigned char*)window, family, building, type);
+        StatsPerfRender(start);
+    }
 }
 
 // Reached through the thunk below with the arguments of EndDraw, then RBX and RDI. EndDraw
@@ -9310,24 +9341,11 @@ static bool InstallUniversalPanelHook(void)
     return true;
 }
 
-static void DrawFactorySparkline(void* game, unsigned char* window)
+static __declspec(noinline) void DrawFactorySparkline(void* game, unsigned char* window)
 {
-    if (!Readable(window + W_HIDDEN, 1) || *(char*)(window + W_HIDDEN) != 0) return;
-    if (!Readable(window + W_BUILDING, sizeof(void*))) return;
-
-    unsigned char* building = *(unsigned char**)(window + W_BUILDING);
-    if (!building || !Readable(building + B_TYPEDESC, sizeof(void*))) return;
-
-    unsigned char* typeDesc = *(unsigned char**)(building + B_TYPEDESC);
-    if (!typeDesc || !Readable(typeDesc + T_BUILDING_TYPE, sizeof(int)) ||
-        *(int*)(typeDesc + T_BUILDING_TYPE) != FACTORY_TYPE)
-        return;
-
-    if (!Readable(window + W_X, sizeof(float)) || !Readable(window + W_Y, sizeof(float)) ||
-        !Readable(window + W_OFFX, sizeof(float)) ||
-        !Readable(window + W_OFFY, sizeof(float)) ||
-        !Readable(g_exeBase + P_PANEL_FONT, sizeof(void*)))
-        return;
+    int type;
+    unsigned char* building = WindowBuilding(window, FACTORY_TYPE, FACTORY_TYPE, &type);
+    if (!building || !StatsSampleRange(g_exeBase + P_PANEL_FONT, sizeof(void*))) return;
 
     void* font = *(void**)(g_exeBase + P_PANEL_FONT);
     if (!font) return;
@@ -9366,7 +9384,7 @@ static void DrawFactorySparkline(void* game, unsigned char* window)
     // plotX = baseX + DPI*405 with the trace width unchanged at DPI*130. That is
     // still far right of X_INDENT (DPI*110), so the plot keeps its full width and
     // never collides with the label column at any legal window width.
-    float windowWidth = Readable(window + W_WIDTH, sizeof(float))
+    float windowWidth = StatsSampleRange(window + W_WIDTH, sizeof(float))
                         ? *(float*)(window + W_WIDTH) : 0.0f;
     float usableRight;
     if (_finite(windowWidth) && windowWidth > dpi * 200.0f && windowWidth < dpi * 3000.0f)
@@ -9381,7 +9399,8 @@ static void DrawFactorySparkline(void* game, unsigned char* window)
 
     memset(&g_factoryScratch, 0, sizeof(g_factoryScratch));
     memset(g_compactDayScratch, 0, sizeof(g_compactDayScratch));
-    memset(g_fullFrameScratch, 0, sizeof(g_fullFrameScratch));
+    // CopyFullHistory overwrites [0, fullCount); no caller reads beyond it.
+    // Do not clear 96 frames of metrics for every redraw.
     StatsRenderFactoryRef* factory = &g_factoryScratch;
     RenderDay* days = g_compactDayScratch;
     StatsRenderDailyFrame* fullFrames = g_fullFrameScratch;
@@ -9485,9 +9504,8 @@ static void DrawFactorySparkline(void* game, unsigned char* window)
     TooltipEndFrame(window, dpi, font, 0.0f, scrollPixels);
 }
 
-static void FactoryPanelHook(void* game, void* window, void* p3)
+static void DrawFactoryPanel(void* game, void* window)
 {
-    g_originalFactoryPanel(game, window, p3);
 #if STATS_FEAT_HEAT_PROBE
     // Diagnostic only. This proves type 70 reaches the existing 0x7D74D0 hook;
     // HeatProbeObservePanel installs no hook and never draws or writes the window.
@@ -9553,6 +9571,14 @@ static void FactoryPanelHook(void* game, void* window, void* p3)
     }
 }
 
+static void FactoryPanelHook(void* game, void* window, void* p3)
+{
+    g_originalFactoryPanel(game, window, p3);
+    const auto start = StatsPerfNow();
+    DrawFactoryPanel(game, window);
+    StatsPerfRender(start);
+}
+
 // --- The widest panel observer ------------------------------------------------
 // exe+0x72EDE0 is the shared per-window base: the open-window renderer
 // FUN_1406EA0E3 calls it (game, window) from 69 sites, one per window kind, BEFORE
@@ -9580,8 +9606,8 @@ bool StatsDrawBegin(StatsDrawSurface* surface)
 {
     if (!surface || !g_drawGraphSegment || !g_printLeftUnicode || !g_panelEndDraw || !g_printAllTexts ||
         !g_panelBeginDraw || !g_panelSetClipping || InterlockedCompareExchange(&g_tooltipTopLayer, 0, 0) <= 0 || !GraphGlobalsReady() ||
-        !Readable(g_exeBase + P_PANEL_FONT, sizeof(void*)) || !*(void**)(g_exeBase + P_PANEL_FONT) ||
-        !Readable(g_exeBase + P_SCREEN_HEIGHT, 2 * sizeof(int))) return false;
+        !StatsSampleRange(g_exeBase + P_PANEL_FONT, sizeof(void*)) || !*(void**)(g_exeBase + P_PANEL_FONT) ||
+        !StatsSampleRange(g_exeBase + P_SCREEN_HEIGHT, 2 * sizeof(int))) return false;
     g_drawSmallFont = AxisFontOr(*(void**)(g_exeBase + P_PANEL_FONT));
     surface->dpi = LayoutFloat(P_DPI);
     surface->width = (float)*(int*)(g_exeBase + P_SCREEN_WIDTH);
@@ -9608,12 +9634,12 @@ void StatsDrawBarrier(void)
 // Size, position, rotation and colour of what is drawn next. Whoever draws after us may count on them.
 #define P2D_STATE 0x288
 static_assert(sizeof(StatsDrawState) == 0x2BC - P2D_STATE, "the panel's state has moved");
-void StatsDrawKeep(StatsDrawState* state)
+__declspec(noinline) void StatsDrawKeep(StatsDrawState* state)
 {
     memcpy(state, g_exeBase + P_PANEL2D + P2D_STATE, sizeof(*state));
     g_drawBatchOpen = true;
 }
-void StatsDrawRestore(const StatsDrawState* state)
+__declspec(noinline) void StatsDrawRestore(const StatsDrawState* state)
 {
     g_drawSmallFont = NULL;
     memcpy(g_exeBase + P_PANEL2D + P2D_STATE, state, sizeof(*state));

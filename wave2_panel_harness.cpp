@@ -17,6 +17,8 @@
 #include "heat_history.h"
 #include "water_history.h"
 #include "mine_render.h"
+#include "station_render.h"
+#include "storage_render.h"
 #define HeatHistoryCopyBuildingForPointer FakeHeatCopy
 #define WaterHistoryCopyBuildingForPointer FakeWaterCopy
 bool FakeHeatCopy(void* building, HeatRenderBuilding* out);
@@ -657,7 +659,7 @@ void Select(int domain, int preset, int first, int last)
 
 // A compact trace is independent of the full chart's range. Exercise actual
 // graph submissions and text, including unequal date spacing and a gap.
-void MineSparkline(const TsmHost& host)
+void MineSparkline()
 {
     const StatsRuntimeFeatures saved = g_statsRuntimeFeatures;
     g_statsRuntimeFeatures.fullChart = 0;
@@ -739,6 +741,14 @@ void MineSparkline(const TsmHost& host)
           Shown(L"day averages") && Told(L"3. January 1984: 12.375 t/day"));
     Away();
 
+    g_statsRuntimeFeatures = saved;
+}
+
+// Last: deliberately trip each builder's permanent drawing-fault switch.
+void BuilderHooks(const TsmHost& host)
+{
+    SetDpi(1.0f);
+    Away();
     // The extraction builder serves several families. Capture the actual hook
     // on a blank fake image; with no published history only mines can collect.
     static void (*panel)(void*, void*);
@@ -772,7 +782,68 @@ void MineSparkline(const TsmHost& host)
           Shown(L"Collecting...") && MineRenderGetHealth().panelsDrawn == 1 && At<float>(g_window, W_BOTTOM) == 600);
     Check("mine_spark_excludes_forestry_and_wells", ready && !draws(7, 4) && !draws(7, 8) &&
           !draws(0x5C, 2) && !draws(0x5C, 9) && !draws(7, 2, 1));
-    g_statsRuntimeFeatures = saved;
+
+    // Test a readable primary type followed by a lost subtype or deposit field too.
+    auto pages = (unsigned char*)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD old;
+    if (!pages || !VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &old))
+    {
+        Check("builder_fault_page", false);
+        if (pages) VirtualFree(pages, 0, MEM_RELEASE);
+        return;
+    }
+    unsigned char* gone = pages + 4096;
+    static int queries, faults;
+    fake.readablePtr = [](const void* p, size_t n) { ++queries; return Readable_(p, n); };
+    fake.faultFilter = [](const char*, void*) -> long { ++faults; return EXCEPTION_EXECUTE_HANDLER; };
+    g_host = &fake;
+    g_subjectTraceDone = 1; // diagnostic tracing has its own guard
+    auto exercise = [&](int type, void (*draw)(void*, void*), const wchar_t* heading) {
+        if (!draw) return false;
+        queries = faults = 0;
+        const int extraField = type == 7 ? 0x370 : type == 5 ? T_BUILDING_SUBTYPE : 0;
+        for (int level = 0; level < (extraField ? 4 : 3); ++level)
+        {
+            OpenWindow(type);
+            Begin();
+            if (level == 1) At<void*>(g_window, W_BUILDING) = gone;
+            if (level == 2) At<void*>(g_building, B_TYPEDESC) = gone;
+            if (level == 3)
+            {
+                At<void*>(g_building, B_TYPEDESC) = gone - extraField;
+                At<int>(gone - extraField, T_BUILDING_TYPE) = type;
+            }
+            draw(g_window, level == 0 ? gone : g_window);
+            if (faults || g_textCount || g_lineCount || At<float>(g_window, W_BOTTOM) != 600) return false;
+            OpenWindow(type);
+            At<int>(g_type, 0x370) = 2;
+            draw(g_window, g_window);
+            if (queries || faults || !Shown(heading)) return false;
+        }
+        Begin();
+        g_printLeftUnicode = FaultingPrint;
+        draw(g_window, g_window);
+        g_printLeftUnicode = FakePrint;
+        Begin();
+        draw(g_window, g_window);
+        return !queries && faults == 1 && !g_textCount && !g_lineCount && At<float>(g_window, W_BOTTOM) == 600;
+    };
+    Check("mine_subject_and_draw_faults", ready && exercise(7, panel, L"Extraction") &&
+          MineRenderGetHealth().renderFaults == 1 && !MineRenderGetHealth().renderEnabled);
+    StorageRenderInit(&fake, g_image, (void*)FakePrint, 1, 1, 0);
+    Check("storage_subject_and_draw_faults", StorageRenderInstall() && exercise(5, panel, L"Daily-average storage history") &&
+          StorageRenderGetHealth().renderFaults == 1 && !StorageRenderGetHealth().renderEnabled);
+    StationRenderInit(&fake, g_image, (void*)FakePrint, 1, 1, 0);
+    Check("station_subject_and_draw_faults", StationRenderInstall() && exercise(1, panel, L"Station history") &&
+          StationRenderGetHealth().renderFaults == 1 && !StationRenderGetHealth().renderEnabled);
+    g_statsRuntimeFeatures.fullChart = 1;
+    BuildUtilities(97);
+    Check("factory_subject_and_draw_faults", exercise(FACTORY_TYPE, DrawFactoryPanel, L"Output") && !g_renderEnabled);
+    Check("heat_subject_and_draw_faults", exercise(HEAT_PLANT_TYPE, DrawFactoryPanel, StatsText(STATS_TEXT_HEATING_HISTORY)) &&
+          g_heatRenderEnabled == -1);
+    Check("water_subject_and_draw_faults", exercise(97, DrawFactoryPanel, StatsText(STATS_TEXT_WATER_HISTORY)) &&
+          g_waterRenderEnabled == -1);
+    VirtualFree(pages, 0, MEM_RELEASE);
 }
 
 void Months()
@@ -1387,12 +1458,28 @@ int main(int argc, char** argv)
         Formatting();
         SharedStorage();
         Storage();
-        MineSparkline(host);
+        MineSparkline();
         Months();
         BusFill();
         Station();
         Utilities();
         if (argc > 4) DispatchTest::Run(host, argv[4]);
+
+        // Both publication buffers get reused. A stale slot must not make a
+        // replaced building appear, nor override the first duplicate.
+        StatsRenderFactoryRef sample[2] = {}, copy;
+        sample[0].building = sample[1].building = g_building;
+        sample[0].logicalId = 77;
+        sample[1].logicalId = 88;
+        StatsRenderPublishFactories(sample, 2);
+        const bool first = FindFactory(g_building, &copy) && copy.logicalId == 77;
+        StatsRenderPublishFactories(NULL, 0);
+        const bool cleared = !FindFactory(g_building, &copy);
+        sample[0].building = g_window;
+        StatsRenderPublishFactories(sample, 1);
+        Check("factory_index_follows_publication", first && cleared && !FindFactory(g_building, &copy) &&
+              FindFactory(g_window, &copy) && copy.logicalId == 77);
+        BuilderHooks(host);
     }
     if (g_dump) fclose(g_dump);
     printf("RESULT %s failures=%d\n", g_failures ? "fail" : "ok", g_failures);

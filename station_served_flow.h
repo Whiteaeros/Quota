@@ -8,24 +8,15 @@
 
 struct TsmHost;
 
-// Vehicle-side SERVED / ALIGHTINGS collector. This is the real feature behind the
-// dead Building+0xBB0 path: it walks the global vehicle master registry every
-// tick (the validated 0xA317E8/0xA317F0 walk), reuses the probe's consist
-// normalization, and computes per-station boarding/alighting deltas from the
-// runtime-proven predicate:
-//   docked(v): target = parent ? *(parent+0x528) : *(v+0x528); target != null;
-//              *(int)(*(target+0x318)+0x368) == 1 (type-1 passenger station);
-//              phase = *(int)(v+0x594) != 0 (servicing, not en route);
-//              load  = (*(vnorm+0x4B0) - *(vnorm+0x4A8))/8 >= 0
-//   where vnorm = parent ? parent : v (the consist-normalized vehicle for load).
-// A bounded per-vehicle tracking table holds each docked consist's last-seen
-// {station, load}; a per-tick load rise = SERVED (boarding), a drop = ALIGHTINGS.
-// Deltas are only taken across consecutive ticks at the SAME station for the SAME
-// consist (vehicle-ptr reuse / station change / gap all reset the visit). The
-// per-station sums are credited into station_history's existing daily buckets via
-// StationHistoryAddServedFlow -- this module owns no rollover of its own.
+// The sim-thread walk uses the validated 0xA317E8/0xA317F0 vehicle registry.
+// For each consist, resolve its parent's (or its own) current route stop, then
+// +0x528 as a fallback. Only a type-1 passenger station qualifies. No phase
+// gate: alightings happen in phases 0 and 2 as well as during loading.
+// Track the onboard list across consecutive ticks, falling back to net load
+// changes when individuals cannot be compared. A departure delta belongs to
+// the previous stop. StationHistoryAddServedFlow owns the daily buckets.
 //
-// All game reads go through the host readablePtr guard inside SEH; strictly
+// All game reads go through a range check and a local SEH guard; strictly
 // read-only; every offset is version-pinned via stats.ini [servedflow].
 struct StationServedFlowConfig
 {
@@ -70,7 +61,7 @@ struct StationServedFlowConfig
     //   capacity = (int)*(float*)(td + 0x8654)
     // RUNTIME-VALIDATED by the VEHPROBE loadfactor probe (VEHICLE_CAPACITY_RE.md /
     // VEHPROBE_RUNTIME_FINDINGS.md): capacities read 7/45/85 seats, load factors
-    // 0-100%, no invalid reads. Every read still goes through readablePtr + SEH.
+    // 0-100%, no invalid reads. Every read still uses a range check + SEH.
     // CONSISTS ARE SKIPPED (fail closed): a consist's correct capacity is the SUM
     // across members, so crediting the consist's onboard against a single car's
     // seats would over-report. Buses (single vehicles) are the target.
@@ -107,7 +98,7 @@ bool StationServedFlowInit(const TsmHost* host, const StationServedFlowConfig* c
 // Sim-thread only. Call EVERY tick from the dispatcher post-hook AFTER
 // StationHistoryEndDispatch. Not throttled (deltas need per-tick sampling); only
 // the SERVEDFLOW validation log is throttled. Self-guarded by its own SEH: a
-// fault permanently disables ONLY this collector.
+// bad game read is local. Only an unexpected collector fault disables the lane.
 void StationServedFlowObserve(long long tick);
 
 // Drop the per-vehicle tracking table (e.g. a save/generation seam). The tick

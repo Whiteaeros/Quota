@@ -204,6 +204,8 @@ int StatsJobTicketLine(void* building, int line, wchar_t* out, size_t capacity, 
 void StatsRenderInit(const TsmHost* host, unsigned char* exeBase,
                      void* printLeftUnicode, void* getString);
 bool StatsRenderInstall(void);
+// The three shared chart entry points run inside their builder hooks' SEH.
+// StatsSampleRange rejects implausible addresses; it cannot validate a page.
 bool StatsRenderDrawStorageHistory(void* game, void* window,
                                    const StorageRenderBuilding* building,
                                    int interactionEnabled, float* newBottom);

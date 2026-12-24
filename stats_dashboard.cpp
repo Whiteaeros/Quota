@@ -25,6 +25,8 @@
 #include "stats_localization.h"
 #include "stats_wrap.h"
 #include "stats_render.h"
+#include "stats_perf.h"
+#include "stats_sample_range.h"
 #include "tsm_abi.h"
 #include "water_history.h"
 
@@ -446,33 +448,34 @@ unsigned Bucket(const void* building)
     return ((unsigned)((ULONG_PTR)building >> 4) * 2654435761u) >> 16;
 }
 
-void IndexBuildings()
+__declspec(noinline) void** ReadBuildings()
 {
-    g_indexed = NULL;
     unsigned char* game = g_exeBase + DB_GAME;
-    __try
+    if (!StatsSampleRange(game + g_config.buildingsBeginOffset, sizeof(void*)) ||
+        !StatsSampleRange(game + g_config.buildingsEndOffset, sizeof(void*))) return NULL;
+    void** begin = *(void***)(game + g_config.buildingsBeginOffset);
+    void** end = *(void***)(game + g_config.buildingsEndOffset);
+    const size_t bytes = (ULONG_PTR)end - (ULONG_PTR)begin;
+    if (!begin || !bytes || bytes % sizeof(void*) || bytes / sizeof(void*) > sizeof(g_nextSlot) / sizeof(g_nextSlot[0]) ||
+        !StatsSampleRange(begin, bytes)) return NULL;
+    memset(g_firstSlot, -1, sizeof(g_firstSlot));
+    for (int i = 0; i < (int)(bytes / sizeof(void*)); ++i)
     {
-        if (!Readable(game + g_config.buildingsBeginOffset, sizeof(void*)) ||
-            !Readable(game + g_config.buildingsEndOffset, sizeof(void*))) return;
-        void** begin = *(void***)(game + g_config.buildingsBeginOffset);
-        void** end = *(void***)(game + g_config.buildingsEndOffset);
-        const size_t bytes = (ULONG_PTR)end - (ULONG_PTR)begin;
-        if (!begin || !bytes || bytes % sizeof(void*) || bytes / sizeof(void*) > sizeof(g_nextSlot) / sizeof(g_nextSlot[0]) ||
-            !Readable(begin, bytes)) return;
-        memset(g_firstSlot, -1, sizeof(g_firstSlot));
-        for (int i = 0; i < (int)(bytes / sizeof(void*)); ++i)
-        {
-            if (!begin[i]) continue;
-            const unsigned bucket = Bucket(begin[i]);
-            g_nextSlot[i] = g_firstSlot[bucket];
-            g_firstSlot[bucket] = i;
-        }
-        g_indexed = begin;
+        if (!begin[i]) continue;
+        const unsigned bucket = Bucket(begin[i]);
+        g_nextSlot[i] = g_firstSlot[bucket];
+        g_firstSlot[bucket] = i;
     }
+    return begin;
+}
+
+__declspec(noinline) void IndexBuildings()
+{
+    __try { g_indexed = ReadBuildings(); }
     __except (EXCEPTION_EXECUTE_HANDLER) { g_indexed = NULL; }
 }
 
-bool Listed(const void* building)
+__declspec(noinline) bool ReadListed(const void* building)
 {
     if (!g_indexed || !building) return false;
     unsigned char* game = g_exeBase + DB_GAME;
@@ -485,17 +488,27 @@ bool Listed(const void* building)
     return false;
 }
 
-bool Eligible(const void* building)
+__declspec(noinline) bool Listed(const void* building)
+{
+    __try { return ReadListed(building); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+__declspec(noinline) bool ReadEligibility(const unsigned char* at)
+{
+    if (!StatsSampleRange(at, PF_B_DEMOLISHED + 1) || at[PF_B_DEMOLISHED]) return false;
+    const float completion = *(const float*)(at + DB_B_COMPLETION);
+    return _finite(completion) && (!g_config.hideConstruction || completion >= 1.0f);
+}
+
+// Listed rechecks the live slot. Guard the reads themselves with SEH: a
+// per-row VirtualQuery would neither pin that slot nor prevent a race.
+__declspec(noinline) bool Eligible(const void* building)
 {
     __try
     {
         if (!Listed(building)) return false;
-        const unsigned char* at = (const unsigned char*)building;
-        // Listed rechecks the live slot. Guard the reads themselves with SEH: a
-        // per-row VirtualQuery would neither pin that slot nor prevent a race.
-        if ((ULONG_PTR)at < 65536 || at[PF_B_DEMOLISHED]) return false;
-        const float completion = *(const float*)(at + DB_B_COMPLETION);
-        return _finite(completion) && (!g_config.hideConstruction || completion >= 1.0f);
+        return ReadEligibility((const unsigned char*)building);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -1692,56 +1705,67 @@ void Refresh()
 
 // Resolve the anchor of the displayed ticket only on a click. The snapshot may be
 // reordered by now, and the office need no longer have this destination assigned.
-void* FindDestination(const Destination& destination)
+__declspec(noinline) void* ReadDestination(const Destination& destination)
 {
-    __try
+    unsigned char* game = g_exeBase + DB_GAME;
+    void** begin = *(void***)(game + g_config.buildingsBeginOffset);
+    const size_t bytes = *(ULONG_PTR*)(game + g_config.buildingsEndOffset) - (ULONG_PTR)begin;
+    if (!begin || !bytes || bytes % sizeof(void*) || bytes / sizeof(void*) > _countof(g_nextSlot) ||
+        !StatsSampleRange(begin, bytes)) return NULL;
+    for (size_t i = 0; i < bytes / sizeof(void*); ++i)
     {
-        unsigned char* game = g_exeBase + DB_GAME;
-        void** begin = *(void***)(game + g_config.buildingsBeginOffset);
-        const size_t bytes = *(ULONG_PTR*)(game + g_config.buildingsEndOffset) - (ULONG_PTR)begin;
-        if (!begin || !bytes || bytes % sizeof(void*) || bytes / sizeof(void*) > _countof(g_nextSlot) ||
-            !Readable(begin, bytes)) return NULL;
-        for (size_t i = 0; i < bytes / sizeof(void*); ++i)
-        {
-            void* building = begin[i];
-            if ((ULONG_PTR)building < 65536) continue;
-            char live[LANE_DEFINITION_CAPACITY];
-            int x, z;
-            if (PanelReadPlace(building, live, &x, &z) && x == destination.x && z == destination.z &&
-                !strcmp(live, destination.definition)) return building;
-        }
+        void* building = begin[i];
+        if (!StatsSampleRange(building, 1)) continue;
+        char live[LANE_DEFINITION_CAPACITY];
+        int x, z;
+        if (PanelReadPlace(building, live, &x, &z) && x == destination.x && z == destination.z &&
+            !strcmp(live, destination.definition)) return building;
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) {}
     return NULL;
+}
+
+__declspec(noinline) void* FindDestination(const Destination& destination)
+{
+    __try { return ReadDestination(destination); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }
 }
 
 // --- To a building ----------------------------------------------------------------------------------
 // As the game's own "move camera to time-lapse camera position" does it, from the same place in the
 // frame: the position, a point one unit ahead of it, and CalculateView. The camera keeps its angle and
 // about its distance. `loadState` is that of the republic the building was seen in.
-void JumpTo(void* building, long long loadState)
+// Only on an explicit click. Recheck membership immediately before reading
+// the target. If it disappeared, cancel the jump before any camera writes.
+static __declspec(noinline) bool ReadJump(void* building, unsigned char* camera,
+                                          float* target, float* from, float* front)
+{
+    unsigned char* game = g_exeBase + DB_GAME;
+    void** begin = *(void***)(game + g_config.buildingsBeginOffset);
+    size_t bytes = *(ULONG_PTR*)(game + g_config.buildingsEndOffset) - (ULONG_PTR)begin;
+    if (!bytes || bytes % sizeof(void*) || bytes / sizeof(void*) > 1024 * 1024 ||
+        !StatsSampleRange(begin, bytes)) return false;
+    size_t i = 0;
+    while (i < bytes / sizeof(void*) && begin[i] != building) ++i;
+    unsigned char* position = (unsigned char*)building + g_config.positionXOffset;
+    if (i == bytes / sizeof(void*) || !StatsSampleRange(position, 3 * sizeof(float)) ||
+        !StatsSampleRange(camera, DB_C_FRONT + 3 * sizeof(float)) ||
+        !StatsSampleRange(building, PF_B_DEMOLISHED + 1) ||
+        *((unsigned char*)building + PF_B_DEMOLISHED)) return false;
+    memcpy(target, position, 3 * sizeof(float));
+    memcpy(from, camera + DB_C_POSITION, 3 * sizeof(float));
+    memcpy(front, camera + DB_C_FRONT, 3 * sizeof(float));
+    return true;
+}
+
+__declspec(noinline) void JumpTo(void* building, long long loadState)
 {
     DashboardContext now = {};
     if (!g_config.context(&now) || !now.loadState || now.loadState != loadState) return;
-    unsigned char* game = g_exeBase + DB_GAME;
-    if (!g_config.clickToJump || !g_cameraKnown || !building ||
-        !Readable(game + g_config.buildingsBeginOffset, sizeof(void*)) || !Readable(game + g_config.buildingsEndOffset, sizeof(void*)))
-        return;
-    // It may have been pulled down since the list was made. Only what is still listed is looked into, and
-    // what is marked as pulled down stays listed for a while.
-    void** begin = *(void***)(game + g_config.buildingsBeginOffset);
-    void** end = *(void***)(game + g_config.buildingsEndOffset);
-    if (!begin || end <= begin || (size_t)(end - begin) > 1024 * 1024 || !Readable(begin, (size_t)(end - begin) * sizeof(void*))) return;
-    void** at = begin;
-    while (at < end && *at != building) ++at;
-    unsigned char* position = (unsigned char*)building + g_config.positionXOffset;
+    if (!g_config.clickToJump || !g_cameraKnown || !building) return;
     unsigned char* camera = g_exeBase + DB_CAMERA;
-    if (at == end || !Readable(position, 3 * sizeof(float)) || !Readable(camera, DB_C_FRONT + 3 * sizeof(float)) ||
-        !Readable((unsigned char*)building + PF_B_DEMOLISHED, 1) || *((unsigned char*)building + PF_B_DEMOLISHED)) return;
     float target[3], from[3], front[3];
-    memcpy(target, position, sizeof(target));
-    memcpy(from, camera + DB_C_POSITION, sizeof(from));
-    memcpy(front, camera + DB_C_FRONT, sizeof(front));
+    __try { if (!ReadJump(building, camera, target, from, front)) return; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return; }
     for (int i = 0; i < 3; ++i)
         if (!_finite(target[i]) || !_finite(from[i]) || !_finite(front[i]) || fabsf(target[i]) > 50000.0f) return;
     const float length = sqrtf(front[0] * front[0] + front[1] * front[1] + front[2] * front[2]);
@@ -2913,7 +2937,7 @@ bool InterfaceIsOn() { return !g_interfaceKnown || *(g_exeBase + DB_GAME + DB_G_
 
 // Right after the game has read its devices and before anybody looks at them, on the thread that read them and
 // under the lock. It only notes what the next frame has to do. True the first time that it may take anything.
-bool TakeInput(unsigned char* input)
+__declspec(noinline) bool TakeInput(unsigned char* input)
 {
     const bool wasOurs = g_buttons[0].ours; // KeepTaken lets go on the release sample
     KeepTaken(input); // first: nothing below may fail before it
@@ -2990,7 +3014,7 @@ void AskForTheKey()
 }
 
 // A frame begins with what was asked for, and ends with where the window now is.
-void TakeOver()
+bool TakeOver()
 {
     const ULONGLONG now = g_clock();
     const DWORD thread = GetCurrentThreadId();
@@ -3001,6 +3025,13 @@ void TakeOver()
         if (g_lastFrameMs && now - g_lastFrameMs > DB_SIGHT_MS) OutOfSight(); // also when nobody looked meanwhile
         g_lastFrameMs = now;
         g_drawThread = thread;
+        // Even closed, publish the frame heartbeat for the input thread. No
+        // panel state, second handover, or drawing on an idle frame.
+        if (!g_open && !g_asked.toggle && !g_sight.there)
+        {
+            g_asked = {};
+            return false;
+        }
         asked = g_asked;
         g_asked = {};
         g_leftHeld = g_buttons[0].ours;
@@ -3017,6 +3048,7 @@ void TakeOver()
     g_clickY = asked.y;
     g_wheel = asked.wheel;
     if (asked.toggle) Toggle();
+    return true;
 }
 void HandOver()
 {
@@ -3058,9 +3090,8 @@ void DrawPointer()
     }
 }
 
-void DrawFrame()
+__declspec(noinline) void DrawFrame()
 {
-    if (!g_inputHooked) AskForTheKey();
     if (g_open) Settle();
     if (g_escape)
     {
@@ -3096,11 +3127,25 @@ void DrawFrame()
     }
 }
 
-void OnFrame()
+__declspec(noinline) bool OnFrame()
 {
-    TakeOver();
-    DrawFrame();
-    HandOver();
+    if (!g_inputHooked) AskForTheKey();
+    if (!TakeOver()) return true; // vanilla batch, independent of prior drawing
+
+    const auto start = StatsPerfNow();
+    StatsDrawState state;
+    StatsDrawKeep(&state);
+    __try
+    {
+        DrawFrame();
+        HandOver();
+    }
+    __finally
+    {
+        StatsDrawRestore(&state);
+        StatsPerfRender(start);
+    }
+    return StatsDrawBatchIsOpen();
 }
 
 // --- The two hooks -----------------------------------------------------------------------------------
@@ -3112,14 +3157,26 @@ void FrameEndHook(void* panel2d)
     bool batch = true; // open, as the game left it
     if (Running() && StatsRenderClaimRenderThread())
     {
-        StatsDrawState state;
-        StatsDrawKeep(&state);
-        __try { OnFrame(); }
-        __except (g_host->faultFilter("stats dashboard", GetExceptionInformation())) { StandDown("the window"); }
-        StatsDrawRestore(&state);
-        batch = StatsDrawBatchIsOpen(); // not after a fault between the two halves of a barrier
+        __try { batch = OnFrame(); }
+        __except (g_host->faultFilter("stats dashboard", GetExceptionInformation()))
+        {
+            StandDown("the window");
+            batch = StatsDrawBatchIsOpen(); // not after a fault between the two halves of a barrier
+        }
     }
     if (batch) (*(t_EndDraw*)(g_exeBase + DB_ENDDRAW_IAT))(panel2d);
+}
+
+// Called only under g_handover and SEH. A closed window must still see a
+// drag that starts outside, and keep swallowing previously taken buttons
+// and Escape until release. A pending toggle can need fresh cursor samples.
+__declspec(noinline) bool IdleInput(const unsigned char* input)
+{
+    static const Button released[DB_BUTTONS] = {};
+    static const unsigned char up[DB_BUTTONS * 2] = {};
+    return g_inputTold && !g_sight.there && !g_asked.toggle && !g_escapeOurs &&
+           !memcmp(g_buttons, released, sizeof(released)) &&
+           !input[DB_I_PRESSED + g_hotkeyCode] && !memcmp(input + DB_I_BUTTONS, up, sizeof(up));
 }
 
 void RefreshDataHook(void* input, void* window, void* timer)
@@ -3133,8 +3190,12 @@ void RefreshDataHook(void* input, void* window, void* timer)
         AcquireSRWLockExclusive(&g_handover);
         __try
         {
-            first = TakeInput((unsigned char*)input);
-            drawThread = g_drawThread;
+            if (IdleInput((unsigned char*)input)) g_mouse = {};
+            else
+            {
+                first = TakeInput((unsigned char*)input);
+                drawThread = g_drawThread;
+            }
         }
         __finally { ReleaseSRWLockExclusive(&g_handover); }
     }

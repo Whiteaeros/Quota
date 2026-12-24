@@ -46,6 +46,7 @@ ONE_SHOT_M05 = (
 # Periodic diagnostics that MUST stay ungated: one line per report each, and
 # they are what makes a session diagnosable at all.
 HEALTH_LINES = (
+    "stats PERF ticks=",
     "stats M1 HEALTH",
     "stats HEAT HEALTH",
     "stats MINE HEALTH",

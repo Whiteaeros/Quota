@@ -30,7 +30,7 @@ SOURCES = (
     "history_persistence.cpp", "history_binning.cpp", "storage_span_ring.cpp", "mine_history.cpp", "mine_render.cpp",
     "tsm_util.cpp", "water_history.cpp", "water_probe.cpp", "building_lane.cpp",
     "panel_families.cpp", "do_job_tickets.cpp", "stats_dashboard.cpp",
-    "station_history.cpp",
+    "station_history.cpp", "station_render.cpp", "storage_history.cpp", "storage_render.cpp",
 )
 # The font of the panels, if the game is installed; see LoadFont in panel_harness_game.h.
 SHIPPED_FONT = pathlib.Path(os.environ.get("STATS_ARIAL_FNT") or os.path.expanduser(
@@ -41,6 +41,15 @@ FAMILY = "panel_families.cpp"
 
 # name -> (source, [(anchor, replacement)], claims that must go red)
 MUTATIONS = {
+    **{f"{lane}_subject_fault_disables_rendering": (f"{lane}_render.cpp", [
+        ("if (!PanelSubject(bytes, building, originalBottom)) return;",
+         "if (!ReadPanelSubject(bytes, building, originalBottom)) return;"),
+    ], (f"{lane}_subject_and_draw_faults",)) for lane in ("mine", "storage", "station")},
+    "lost_subject_disables_factory_builder": (RENDER, [
+        ("    __try { return ProbeWindowBuilding(window, low, high, type); }\n"
+         "    __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }",
+         "    return ProbeWindowBuilding(window, low, high, type);"),
+    ], ("factory_subject_and_draw_faults", "heat_subject_and_draw_faults", "water_subject_and_draw_faults")),
     "mine_spark_fixed_x": (RENDER, [
         ("anchor = baseX + width - dpi * 90.0f;", "anchor = baseX + dpi * 575.0f;"),
     ], ("mine_spark_right_anchored",)),
@@ -91,8 +100,8 @@ MUTATIONS = {
          "if (unload && !At<unsigned char>(assignment, PF_A_VALID)) continue;"),
     ], ("invalid_sources_do_not_explain_empty_targets",)),
     "everything_on_the_shelf_is_offered": (FAMILY, [
-        ("!IsAssigned(ticks, ticked, typeDesc, recipe, resource)",
-         "(unload && !IsAssigned(ticks, ticked, typeDesc, recipe, resource))"),
+        ("!IsAssigned(ticks, ticked, typeDesc, recipe, resource, assignmentIndex)",
+         "(unload && !IsAssigned(ticks, ticked, typeDesc, recipe, resource, assignmentIndex))"),
     ], ("unticked_meat_is_not_an_offer",)),
     "the_diagnosis_ends_at_the_eighth_pair": (FAMILY, [
         ("anyStock = anyStock || stocked[good];", "if (emptyCount < PANEL_EMPTY_LIMIT) anyStock |= stocked[good];"),

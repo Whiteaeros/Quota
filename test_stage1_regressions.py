@@ -249,6 +249,12 @@ MUTATIONS = {
         ("            StationHistoryBoardingsUnknown(target, load); // first sight",
          "            StationHistoryBoardingsUnknown(target, INT_MAX); // first sight"),
     ], ("an_unseen_boarding_excuses_no_more_than_it_can_hold",)),
+    "freight_single_counts_as_vanished": ("flow", "station_served_flow.cpp", [
+        ("        if (idx >= 0) g_track[idx].seenTick = tick;\n", ""),
+        ("        bool credited = idx >= 0 && g_track[idx].lastTick == tick;",
+         "        if (idx >= 0) g_track[idx].seenTick = tick;\n"
+         "        bool credited = idx >= 0 && g_track[idx].lastTick == tick;"),
+    ], ("a_freight_single_after_detaching_has_not_vanished",)),
     "i4_unreadable_vehicles_ignored": ("flow", "station_served_flow.cpp", [
         ("    return everyVehicleRead;\n", "    return true;\n"),
         ("    ReportVanishedVehicles(tick);\n", ""),
@@ -554,11 +560,23 @@ class Stage1Regressions(unittest.TestCase):
         self.toolchain.compile(directory / compiled, output, ROOT)
         return {compiled: output}
 
+    def test_sampler_faults(self):
+        completed, checks = self.run_harness("faults", {}, "faults")
+        detail = completed.stdout + completed.stderr
+        self.assertEqual(0, completed.returncode, detail)
+        for claim in ("warehouse_gap", "station_gap", "station_probe_skips_bad_person",
+                      "mine_optional_reads", "heat_optional_stock", "water_gap",
+                      "no_history_queries", "vehicle_recovery", "vehicle_optional_reads",
+                      "vehicle_parent_gap", "no_vehicle_queries", "only_fixture_reads_faulted"):
+            self.assertEqual(1, checks.get(claim), detail)
+
     def test_sampling_budget(self):
         completed, checks = self.run_harness("sampling", {}, "budget")
         detail = completed.stdout + completed.stderr
         self.assertEqual(0, completed.returncode, detail)
-        for claim in ("sampling_keeps_metrics", "no_per_factory_queries",
+        for claim in ("collision_and_duplicate_order", "tracked_addresses_release_last_owner",
+                      "perf_window", "other_threads_never_probe_the_live_world", "optional_probes_are_guarded",
+                      "sampling_keeps_metrics", "no_per_factory_queries",
                       "unreadable_optional_metrics_are_local", "stale_resource_is_not_accepted",
                       "heat_sampling_without_queries", "identity_and_town_without_queries"):
             self.assertEqual(1, checks.get(claim), detail)

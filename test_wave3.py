@@ -873,16 +873,17 @@ MUTATIONS = {
     "a_switch_is_ignored": (RENDER, [
         ("    if (building && PanelFamilyLane(family))\n", "    if (building)\n"),
     ], ("one_family_off_leaves_the_others_on",)),
-    "a_faulty_hook_tries_again": (RENDER, [
-        ('        g_host->log("stats PANELS universal hook stood down after a fault");\n'
-         "        InterlockedExchange(&g_universalHook, -1);\n", ""),
-    ], ("a_fault_stands_the_hook_down_and_the_game_goes_on",)),
-    "power_looks_before_it_is_guarded": (RENDER, [
-        ("    if (PanelFamilyLane(PANEL_FAMILY_POWER)) DrawFamilyGuarded(game, window, PANEL_FAMILY_POWER, NULL, 0);\n",
-         "    int type = 0;\n"
-         "    unsigned char* building = WindowBuilding(window, PF_POWER_PLANT, PF_POWER_PLANT, &type);\n"
-         "    if (building) DrawFamilyGuarded(game, window, PANEL_FAMILY_POWER, building, type);\n"),
-    ], ("a_power_window_that_faults_costs_only_its_family",)),
+    "a_lost_subject_stands_the_hook_down": (RENDER, [
+        ("    __try { building = ProbePanelBuilding(window, type); }\n"
+         "    __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }",
+         "    building = ProbePanelBuilding(window, type);"),
+    ], ("universal_subject_and_draw_faults",)),
+    "a_lost_subject_disables_power": (RENDER, [
+        ("building = WindowBuilding(window, PF_POWER_PLANT", "building = ProbeWindowBuilding(window, PF_POWER_PLANT"),
+    ], ("power_subject_and_draw_faults",)),
+    "a_faulty_family_tries_again": (RENDER, [
+        ("        InterlockedExchange(&g_familyRenderEnabled[family], -1);\n", ""),
+    ], ("universal_subject_and_draw_faults", "power_subject_and_draw_faults")),
     # --- the panels
     "three_decimals_are_enough": (RENDER, [
         ("value < unit && decimals < 5;", "value < unit && decimals < 3;"),

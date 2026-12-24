@@ -55,6 +55,8 @@
 #include "connected_stock.h"
 #include "stats_crew.h"
 #include "stats_sample_range.h"
+#include "stats_history_index.h"
+#include "stats_perf.h"
 
 // Milestone-0.5 DISCOVERY logging: the read-only runtime instrumentation from
 // the reverse-engineering phase. It is how the building/recipe/identity/save
@@ -409,7 +411,7 @@ static void CloseTransactionFrame(void)
 // The index cell that holds `building`, or the empty one it would go in.
 static unsigned TransactionIndexCell(const BYTE* building)
 {
-    unsigned cell = (unsigned)(((ULONG_PTR)building >> 4) * 2654435761u) >> 7;
+    unsigned cell = StatsIndex<TX_FACTORY_CAPACITY>::home((ULONG_PTR)building);
     for (;; ++cell)
     {
         cell &= TX_INDEX_CAPACITY - 1;
@@ -438,7 +440,8 @@ static TransactionFactory* FindTransactionFactory(BYTE* building)
     TransactionFactory* factory =
         &g_transactionFrame.factories[g_transactionFrame.factoryCount++];
     g_transactionFrame.index[cell] = (unsigned short)g_transactionFrame.factoryCount;
-    memset(factory, 0, sizeof(*factory));
+    // Individual resources are initialized on first use below.
+    memset(factory, 0, offsetof(TransactionFactory, resources));
     factory->building = building;
     factory->complete = 1;
     factory->callsite1Complete = 1;
@@ -1101,27 +1104,27 @@ static void BeginPanelFamilies(const ProbeSnapshot* snapshot, bool contextReady,
         strcpy_s(context.folder, sizeof(context.folder), g_m1ActiveFolder);
         strcpy_s(context.epoch, sizeof(context.epoch), g_m1ActiveEpoch);
     }
-    PanelFamiliesBeginDispatch(&context);
-    DoJobTicketsBeginDispatch(&context);
+    StatsPerfMeasure(PERF_PANELS, [&] { PanelFamiliesBeginDispatch(&context); });
+    StatsPerfMeasure(PERF_TICKETS, [&] { DoJobTicketsBeginDispatch(&context); });
 }
 
 // The job tickets are told whatever the families are.
 static void PanelsObserve(void* building, void* typeDesc, int type, const PanelTransactions* transactions)
 {
-    PanelFamiliesObserve(building, typeDesc, type, transactions);
-    DoJobTicketsObserve(building, typeDesc, type);
+    StatsPerfMeasure(PERF_PANELS, [&] { PanelFamiliesObserve(building, typeDesc, type, transactions); });
+    StatsPerfMeasure(PERF_TICKETS, [&] { DoJobTicketsObserve(building, typeDesc, type); });
 }
 
 static void PanelsRecordUnread(void* building, int type)
 {
-    PanelFamiliesRecordUnread(building, type);
-    DoJobTicketsRecordUnread(building, type);
+    StatsPerfMeasure(PERF_PANELS, [&] { PanelFamiliesRecordUnread(building, type); });
+    StatsPerfMeasure(PERF_TICKETS, [&] { DoJobTicketsRecordUnread(building, type); });
 }
 
 static void PanelsEndDispatch(void)
 {
-    PanelFamiliesEndDispatch();
-    DoJobTicketsEndDispatch();
+    StatsPerfMeasure(PERF_PANELS, [&] { PanelFamiliesEndDispatch(); });
+    StatsPerfMeasure(PERF_TICKETS, [&] { DoJobTicketsEndDispatch(); });
 }
 
 static void RecordIncompletePanelWalk(const ProbeSnapshot* snapshot)
@@ -1611,12 +1614,14 @@ static void CollectRecipeStocks(FactorySample* sample)
     }
     sample->wasteFull = wasteFull;
     sample->stockComplete = 1;
+    ConnectedStock::Graph graph;
+    if (sample->consumptionCount) ConnectedStock::Collect(building, graph);
     for (int recipe = 0; recipe < sample->consumptionCount; recipe++)
     {
         if (matches[recipe] != 1) sample->inputStock[recipe] = 0.0;
         // A connected store cannot resolve ambiguous on-site stock, even if it is empty.
         if (matches[recipe] > 1) { sample->stockObserved[recipe] = 0; continue; }
-        const auto supply = ConnectedStock::Read(building, sample->consumption[recipe].resourcePointer, true);
+        const auto supply = ConnectedStock::Read(graph, sample->consumption[recipe].resourcePointer, true);
         sample->stockObserved[recipe] = matches[recipe] == 1 || supply.found;
         sample->inputStock[recipe] += supply.quantity;
     }
@@ -1746,20 +1751,61 @@ static int QuantizePosition(float value)
     return (int)(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
 }
 
+// The persistent identity table is authoritative. Preserve its slot order for
+// ties at the same location, the last serial match, and lowest free slot reuse.
+static StatsHistoryIndex<MAX_IDENTITIES> g_factoryPosition, g_factorySerial;
+static int g_factoryActive[MAX_IDENTITIES], g_factoryActiveCount, g_factoryFree;
+
+static ULONGLONG FactorySerial(int serial) { return (ULONGLONG)(unsigned)serial + 1; }
+
+static void IndexFactory(int index)
+{
+    const IdentityRecord& record = g_identities[index];
+    g_factoryPosition.putPosition(record.quantizedX, record.quantizedZ, index);
+    g_factorySerial.putKey(FactorySerial(record.serializationIndex), index);
+    g_factoryActive[g_factoryActiveCount++] = index;
+}
+
+static void RebuildFactoryIndex()
+{
+    g_factoryPosition.clear();
+    g_factorySerial.clear();
+    g_factoryFree = g_factoryActiveCount = 0;
+    for (int i = 0; i < MAX_IDENTITIES; ++i)
+        if (g_identities[i].used && g_identities[i].active) IndexFactory(i);
+}
+
+static void RetireMissingFactories(LONG64 tick)
+{
+    for (int i = 0; i < g_factoryActiveCount; )
+    {
+        int slot = g_factoryActive[i];
+        IdentityRecord& record = g_identities[slot];
+        if (record.lastSeenTick == tick || ++record.missedObservations < IDENTITY_RETIRE_OBSERVATIONS)
+        {
+            ++i;
+            continue;
+        }
+        record.active = 0;
+        g_factoryPosition.erasePosition(record.quantizedX, record.quantizedZ, slot);
+        g_factorySerial.eraseKey(FactorySerial(record.serializationIndex), slot);
+        if (slot < g_factoryFree) g_factoryFree = slot;
+        g_factoryActive[i] = g_factoryActive[--g_factoryActiveCount];
+        M1IdentityDirty();
+    }
+}
+
 static void AssignIdentity(FactorySample* sample, int type, LONG64 tick,
                            bool* matchedExisting, bool* generationChanged)
 {
     IdentityRecord* exact = NULL;
     IdentityRecord* structural = NULL;
     IdentityRecord* indexed = NULL;
-    for (int i = 0; i < MAX_IDENTITIES; i++)
+    for (int i = g_factoryPosition.findPosition(sample->quantizedX, sample->quantizedZ);
+         i >= 0; i = g_factoryPosition.next(i))
     {
         IdentityRecord* candidate = &g_identities[i];
-        if (candidate->used && candidate->active &&
-            candidate->serializationIndex == sample->serializationIndex)
-            indexed = candidate;
-        if (!candidate->used || !candidate->active ||
-            candidate->quantizedX != sample->quantizedX ||
+        if (candidate->quantizedX != sample->quantizedX ||
             candidate->quantizedZ != sample->quantizedZ || candidate->type != type ||
             candidate->recipeSignature != sample->recipeSignature) continue;
         if (!structural || candidate->lastSeenTick > structural->lastSeenTick) structural = candidate;
@@ -1775,9 +1821,11 @@ static void AssignIdentity(FactorySample* sample, int type, LONG64 tick,
     *generationChanged = false;
     if (!identity)
     {
-        for (int i = 0; i < MAX_IDENTITIES; i++)
-            if (!g_identities[i].used || !g_identities[i].active)
-            { identity = &g_identities[i]; break; }
+        for (int i = g_factorySerial.findKey(FactorySerial(sample->serializationIndex));
+             i >= 0; i = g_factorySerial.next(i)) indexed = &g_identities[i];
+        while (g_factoryFree < MAX_IDENTITIES && g_identities[g_factoryFree].active)
+            ++g_factoryFree;
+        if (g_factoryFree < MAX_IDENTITIES) identity = &g_identities[g_factoryFree];
         if (!identity || g_nextLogicalId > M1_MAX_LOGICAL_ID)
         {
             sample->logicalId = -1;
@@ -1807,6 +1855,12 @@ static void AssignIdentity(FactorySample* sample, int type, LONG64 tick,
         identity->quantizedX != sample->quantizedX || identity->quantizedZ != sample->quantizedZ ||
         identity->type != type || identity->recipeSignature != sample->recipeSignature)
         M1IdentityDirty();
+    int slot = (int)(identity - g_identities);
+    if (*matchedExisting && identity->serializationIndex != sample->serializationIndex)
+    {
+        g_factorySerial.eraseKey(FactorySerial(identity->serializationIndex), slot);
+        g_factorySerial.putKey(FactorySerial(sample->serializationIndex), slot);
+    }
     identity->serializationIndex = sample->serializationIndex;
     identity->active = 1;
     identity->missedObservations = 0;
@@ -1815,6 +1869,7 @@ static void AssignIdentity(FactorySample* sample, int type, LONG64 tick,
     identity->type = type;
     identity->recipeSignature = sample->recipeSignature;
     identity->lastSeenTick = tick;
+    if (!*matchedExisting) IndexFactory(slot);
     sample->logicalId = identity->logicalId;
     sample->generation = identity->generation;
     sample->generationChanged = *generationChanged ? 1 : 0;
@@ -1825,7 +1880,8 @@ static void PublishSnapshot(const ProbeSnapshot* snapshot)
     LONG index = g_writeSnapshot++ & 1;
     SnapshotSlot* slot = &g_snapshots[index];
     InterlockedIncrement(&slot->sequence);
-    memcpy(&slot->value, snapshot, sizeof(*snapshot));
+    memcpy(&slot->value, snapshot, offsetof(ProbeSnapshot, factories) +
+           snapshot->sampleCount * sizeof(FactorySample));
     MemoryBarrier();
     InterlockedIncrement(&slot->sequence);
     InterlockedExchange(&g_publishedSnapshot, index);
@@ -1953,6 +2009,11 @@ static bool ReadWorldAnchor(void* building, WorldAnchor* anchor)
 // The building list and the calendar as they are now, not as the last dispatch saw them.
 static bool ReadLiveWorld(void* const** begin, int* count, long long* ordinal)
 {
+    // File detours can also run on an I/O worker. It must not inspect a
+    // mutable game vector. Returning false stages the save until the next
+    // simulation observation settles its lineage.
+    if ((LONG)GetCurrentThreadId() != InterlockedCompareExchange(&g_expectedThread, 0, 0))
+        return false;
     BYTE* game = g_worldGame;
     if (!game || !ReadablePtr(game + g_buildingsBegin, sizeof(BYTE**)) ||
         !ReadablePtr(game + g_buildingsEnd, sizeof(BYTE**)) ||
@@ -2076,10 +2137,31 @@ static void AppendRenderFactory(const FactorySample* sample, const M1Bucket* tod
     }
 }
 
+// A missing descriptor is not proof of demolition. Feed the existing unread
+// path for this address only; passing NULL never dereferences the bad header.
+static void UnreadTrackedHeader(BYTE* building)
+{
+    int tracked = g_statsTracked.find(building);
+    if (tracked < 0) return;
+#if STATS_FEAT_STORAGE_HISTORY
+    if (tracked & STATS_TRACK_STORAGE) StorageHistoryObserveBuilding(building, NULL, 5);
+#endif
+#if STATS_FEAT_STATION_HISTORY
+    if (tracked & STATS_TRACK_STATION) StationHistoryObserveBuilding(building, NULL, g_stationType);
+#endif
+#if STATS_FEAT_MINE_HISTORY
+    if (tracked & STATS_TRACK_MINE) MineHistoryObserveBuilding(building, NULL, g_mineType);
+#endif
+#if STATS_FEAT_HEAT_HISTORY
+    if (tracked & STATS_TRACK_HEAT) HeatHistoryObserveBuilding(building, NULL, 70, NULL);
+#endif
+}
+
 static void ObserveBuildings(BYTE* game, LONG64 tick)
 {
+    StatsPerfTickData = {};
     ProbeSnapshot* snapshot = &g_snapshotScratch;
-    memset(snapshot, 0, sizeof(*snapshot));
+    memset(snapshot, 0, offsetof(ProbeSnapshot, factories));
     snapshot->year = -1;
     snapshot->dayOfYear = -1;
     LONG64 loadSequence = g_boundLoadState >> 1;
@@ -2181,8 +2263,12 @@ static void ObserveBuildings(BYTE* game, LONG64 tick)
     InterlockedExchange64(&g_lastBuildingCount, snapshot->buildingCount);
     FollowRepublic(snapshot, begin);
     UpdateContextSettlement(snapshot->buildingCount);
+    LONG64 setup = StatsPerfNow();
+    LONG64 previousLoad = g_m1ActiveLoadState;
     bool contextReady = g_pendingLoadState == 0 && g_boundLoadState != 0 &&
                         M1TryAdoptContext(g_boundLoadState, g_identities, &g_nextLogicalId);
+    if (contextReady && previousLoad != g_m1ActiveLoadState) RebuildFactoryIndex();
+    StatsPerfFinish(PERF_M1, setup);
     snapshot->observationTick = tick;
     snapshot->activeLoadState = contextReady ? g_m1ActiveLoadState : 0;
 #if STATS_FEAT_ELECTRICITY_PROBE
@@ -2205,35 +2291,36 @@ static void ObserveBuildings(BYTE* game, LONG64 tick)
             {
                 tickScale = panelWeight;
                 tickScaleValid = true;
-                M1PrepareDay(snapshot->year, snapshot->dayOfYear);
+                StatsPerfMeasure(PERF_M1, [&] { M1PrepareDay(snapshot->year, snapshot->dayOfYear); });
             }
         }
     }
 #if STATS_FEAT_STORAGE_HISTORY
-    BeginStorageDispatch(snapshot, tick, contextReady, tickScaleValid ? tickScale : NAN);
+    StatsPerfMeasure(PERF_STORAGE, [&] { BeginStorageDispatch(snapshot, tick, contextReady, tickScaleValid ? tickScale : NAN); });
 #endif
 #if STATS_FEAT_STATION_HISTORY
-    BeginStationDispatch(snapshot, tick, contextReady, tickScaleValid ? tickScale : NAN);
+    StatsPerfMeasure(PERF_STATION, [&] { BeginStationDispatch(snapshot, tick, contextReady, tickScaleValid ? tickScale : NAN); });
 #endif
 #if STATS_FEAT_WATER
-    BeginWaterDispatch(snapshot, tick, contextReady, tickScaleValid ? tickScale : NAN);
+    StatsPerfMeasure(PERF_WATER, [&] { BeginWaterDispatch(snapshot, tick, contextReady, tickScaleValid ? tickScale : NAN); });
 #endif
 #if STATS_FEAT_MINE_HISTORY
-    BeginMineDispatch(snapshot, tick, contextReady, tickScaleValid ? tickScale : NAN);
+    StatsPerfMeasure(PERF_MINE, [&] { BeginMineDispatch(snapshot, tick, contextReady, tickScaleValid ? tickScale : NAN); });
 #endif
 #if STATS_FEAT_HEAT_HISTORY
-    BeginHeatDispatch(snapshot, tick, contextReady, tickScaleValid ? tickScale : NAN);
+    StatsPerfMeasure(PERF_HEAT, [&] { BeginHeatDispatch(snapshot, tick, contextReady, tickScaleValid ? tickScale : NAN); });
 #endif
     BeginPanelFamilies(snapshot, contextReady, panelWeight);
     if (!contextReady || !tickScaleValid) NoteUnsampledTick(snapshot);
     g_renderFactoryCount = 0;
+    int histogram[TYPE_BUCKETS] = {}, observed = 0;
     for (BYTE** current = begin; current != end; current++)
     {
-        BYTE* faultBuilding = *current;
-        int faultType = -1;
+        BYTE* volatile faultBuilding = NULL;
+        volatile int faultType = -1;
         __try
         {
-        BYTE* building = faultBuilding;
+        BYTE* building = faultBuilding = *current;
         // The per-building SEH boundary also covers recipes and their resources.
         // A stale descriptor must not cost the rest of the walk.
         BYTE* typeDesc = StatsSampleRange(building, (size_t)g_buildingTypeDesc + sizeof(BYTE*))
@@ -2241,6 +2328,7 @@ static void ObserveBuildings(BYTE* game, LONG64 tick)
         if (!StatsSampleRange(typeDesc, (size_t)g_typeDescType + sizeof(int)))
         {
             InterlockedIncrement64(&g_invalidBuildings);
+            UnreadTrackedHeader(building);
             if (tickScale > 0.0) M1AcceptedGap(building); // it may be a factory
 #if STATS_FEAT_WATER
             WaterHistoryRecordUnread(building, -1); // or a treatment plant
@@ -2254,80 +2342,120 @@ static void ObserveBuildings(BYTE* game, LONG64 tick)
         if (type < 0 || type >= TYPE_BUCKETS)
         {
             InterlockedIncrement64(&g_invalidTypes);
+            UnreadTrackedHeader(building);
 #if STATS_FEAT_WATER
             WaterHistoryRecordUnread(building, -1);
 #endif
             PanelsRecordUnread(building, -1);
             continue;
         }
-        InterlockedIncrement64(&g_buildingsObserved);
-        InterlockedIncrement64(&g_typeHistogram[type]);
-#if STATS_FEAT_WATER
-        ULONG_PTR waterDescriptorAddress = (ULONG_PTR)typeDesc;
-        ULONG_PTR waterDescriptorBegin = (ULONG_PTR)descriptorBegin;
-        ULONG_PTR waterDescriptorEnd = (ULONG_PTR)descriptorEnd;
-        bool waterDescriptorValid = descriptorVectorValid &&
-            waterDescriptorAddress >= waterDescriptorBegin &&
-            waterDescriptorAddress < waterDescriptorEnd &&
-            ((waterDescriptorAddress - waterDescriptorBegin) % g_descriptorStride) == 0;
-        if ((type == 97 || type == 98) && waterDescriptorValid)
-            WaterHistoryObserveBuilding(building, typeDesc, type);
-        else if (type == 97 || type == 98)
-            WaterHistoryRecordUnread(building, type); // its definition is not in the registry
-        else
-            WaterHistoryObserveBuildingTypeChange(building, type);
-#endif
+        ++histogram[type];
+        ++observed;
+        // One pointer lookup also covers addresses reused by a different
+        // family. Do not broadcast every flat or road to all collectors.
+        const int previous = g_statsTracked.find(building);
+        int route = 0;
+        switch (type)
         {
-            // Before the families below, each of which ends the walk's interest in its own.
+        case 5: route = STATS_TRACK_STORAGE; break;
+        case 70: route = STATS_TRACK_HEAT; break;
+        case 97: case 98: route = STATS_TRACK_WATER; break;
+        case PF_SHOP: case PF_SCHOOL: case PF_KINDERGARTEN: case PF_KINO:
+        case PF_PUB: case PF_SPORT: case PF_HOSPITAL: case PF_FARM:
+        case PF_DISTRIBUTION: case PF_RAIL_DISTRIBUTION: case PF_CONSTRUCTION:
+        case PF_POWER_PLANT: case PF_TECHNICAL: case PF_TRASH_STAND:
+            route = STATS_TRACK_PANEL; break;
+        case FACTORY_TYPE: break;
+        default:
+            if (previous < 0 && type != (int)g_stationType && type != (int)g_mineType) continue;
+            break;
+        }
+        // Station and mine types are configurable. Preserve the storage >
+        // station > mine > heat/factory precedence even for a custom layout.
+        if (type != 5)
+        {
+            if (type == (int)g_stationType) route |= STATS_TRACK_STATION;
+            else if (type == (int)g_mineType) route |= STATS_TRACK_MINE;
+        }
+        if (previous > 0)
+        {
+            const int changed = previous & ~route;
+#if STATS_FEAT_STORAGE_HISTORY
+            if (changed & STATS_TRACK_STORAGE) StorageHistoryObserveBuildingTypeChange(building, type);
+#endif
+#if STATS_FEAT_STATION_HISTORY
+            if (changed & STATS_TRACK_STATION) StationHistoryObserveBuildingTypeChange(building, type);
+#endif
+#if STATS_FEAT_MINE_HISTORY
+            if (changed & STATS_TRACK_MINE) MineHistoryObserveBuildingTypeChange(building, type);
+#endif
+#if STATS_FEAT_HEAT_HISTORY
+            if (changed & STATS_TRACK_HEAT) HeatHistoryObserveBuildingTypeChange(building, type);
+#endif
+#if STATS_FEAT_WATER
+            if (changed & STATS_TRACK_WATER) WaterHistoryObserveBuildingTypeChange(building, type);
+#endif
+        }
+#if STATS_FEAT_WATER
+        if (route & STATS_TRACK_WATER)
+        {
+            LONG64 start = StatsPerfNow();
+            bool waterDescriptorValid = descriptorVectorValid &&
+                (ULONG_PTR)typeDesc >= (ULONG_PTR)descriptorBegin &&
+                (ULONG_PTR)typeDesc < (ULONG_PTR)descriptorEnd &&
+                ((ULONG_PTR)typeDesc - (ULONG_PTR)descriptorBegin) % g_descriptorStride == 0;
+            if (waterDescriptorValid)
+                WaterHistoryObserveBuilding(building, typeDesc, type);
+            else
+                WaterHistoryRecordUnread(building, type); // its definition is not in the registry
+            StatsPerfFinish(PERF_WATER, start);
+        }
+#endif
+        if ((route & STATS_TRACK_PANEL) || previous >= STATS_TRACK_PANEL)
+        {
             static PanelTransactions transactions; // simulation thread only
             if (type == PF_POWER_PLANT) CopyPanelTransactions(building, &transactions);
             PanelsObserve(building, typeDesc, type, &transactions);
         }
 #if STATS_FEAT_STORAGE_HISTORY
-        if (type == 5)
+        if (route & STATS_TRACK_STORAGE)
         {
-            StorageHistoryObserveBuilding(building, typeDesc, type);
+            StatsPerfMeasure(PERF_STORAGE, [&] { StorageHistoryObserveBuilding(building, typeDesc, type); });
             continue;
         }
-        StorageHistoryObserveBuildingTypeChange(building, type);
 #endif
 #if STATS_FEAT_STATION_HISTORY
-        if (type == (int)g_stationType)
+        if (route & STATS_TRACK_STATION)
         {
-            StationHistoryObserveBuilding(building, typeDesc, type);
+            StatsPerfMeasure(PERF_STATION, [&] { StationHistoryObserveBuilding(building, typeDesc, type); });
             continue;
         }
-        StationHistoryObserveBuildingTypeChange(building, type);
 #endif
 #if STATS_FEAT_MINE_HISTORY
-        // Slice M-1. Deliberately placed AFTER the storage and station clauses so
-        // neither of their type-change paths loses a building it used to see, and
-        // BEFORE the factory bail so a mine never falls through to factory logic.
-        // The eligibility gate (ore/gravel deposit types only) lives in the
-        // collector, next to the offsets it depends on.
-        if (type == (int)g_mineType)
+        if (route & STATS_TRACK_MINE)
         {
-            MineHistoryObserveBuilding(building, typeDesc, type);
+            StatsPerfMeasure(PERF_MINE, [&] { MineHistoryObserveBuilding(building, typeDesc, type); });
             continue;
         }
-        MineHistoryObserveBuildingTypeChange(building, type);
 #endif
 #if STATS_FEAT_HEAT_HISTORY
-        if (type == 70)
+        if (route & STATS_TRACK_HEAT)
         {
+            LONG64 start = StatsPerfNow();
             HeatAcceptedSample accepted = {};
             CopyHeatAcceptedSample(building, &accepted);
             HeatHistoryObserveBuilding(building, typeDesc, type, &accepted);
+            StatsPerfFinish(PERF_HEAT, start);
             continue;
         }
-        HeatHistoryObserveBuildingTypeChange(building, type);
 #endif
         if (type != FACTORY_TYPE) continue;
-
+        LONG64 factoryStart = StatsPerfNow();
         snapshot->type6Count++;
-        FactorySample overflowSample = {};
+        FactorySample overflowSample;
         FactorySample* sample = snapshot->sampleCount < MAX_FACTORIES
             ? &snapshot->factories[snapshot->sampleCount++] : &overflowSample;
+        memset(sample, 0, sizeof(*sample));
         if (!StatsSampleRange(building + g_serialIndex, sizeof(int)) ||
             !StatsSampleRange(building + g_positionX, sizeof(float)) ||
             !StatsSampleRange(building + g_positionZ, sizeof(float)) ||
@@ -2338,6 +2466,7 @@ static void ObserveBuildings(BYTE* game, LONG64 tick)
         {
             InterlockedIncrement64(&g_invalidBuildings);
             if (tickScale > 0.0) M1AcceptedGap(building);
+            StatsPerfFinish(PERF_M1, factoryStart);
             continue;
         }
 
@@ -2361,6 +2490,7 @@ static void ObserveBuildings(BYTE* game, LONG64 tick)
             InterlockedIncrement64(&g_invalidBuildings);
             if (contextReady) InterlockedIncrement(&g_m1InvalidSamples);
             if (tickScale > 0.0) M1AcceptedGap(building);
+            StatsPerfFinish(PERF_M1, factoryStart);
             continue;
         }
 
@@ -2443,6 +2573,7 @@ static void ObserveBuildings(BYTE* game, LONG64 tick)
                 : tickScaleValid ? M1FindBucket(sample) : NULL;
             AppendRenderFactory(sample, today);
         }
+        StatsPerfFinish(PERF_M1, factoryStart);
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
@@ -2453,6 +2584,7 @@ static void ObserveBuildings(BYTE* game, LONG64 tick)
             if (faultType == 97 || faultType == 98 || faultType < 0)
                 WaterHistoryRecordUnread(faultBuilding, faultType);
 #endif
+            if (faultType < 0) UnreadTrackedHeader(faultBuilding);
             PanelsRecordUnread(faultBuilding, faultType);
 #if STATS_FEAT_HEAT_HISTORY
             if (faultType == 70)
@@ -2466,38 +2598,32 @@ static void ObserveBuildings(BYTE* game, LONG64 tick)
         }
     }
 #if STATS_FEAT_STORAGE_HISTORY
-    StorageHistoryEndDispatch();
+    StatsPerfMeasure(PERF_STORAGE, [&] { StorageHistoryEndDispatch(); });
 #endif
 #if STATS_FEAT_STATION_HISTORY
-    StationHistoryEndDispatch();
+    StatsPerfMeasure(PERF_STATION, [&] { StationHistoryEndDispatch(); });
 #endif
 #if STATS_FEAT_WATER
-    WaterHistoryEndDispatch();
+    StatsPerfMeasure(PERF_WATER, [&] { WaterHistoryEndDispatch(); });
 #endif
 #if STATS_FEAT_MINE_HISTORY
-    MineHistoryEndDispatch();
+    StatsPerfMeasure(PERF_MINE, [&] { MineHistoryEndDispatch(); });
 #endif
 #if STATS_FEAT_HEAT_HISTORY
-    HeatHistoryEndDispatch();
+    StatsPerfMeasure(PERF_HEAT, [&] { HeatHistoryEndDispatch(); });
 #endif
     PanelsEndDispatch();
+    InterlockedAdd64(&g_buildingsObserved, observed);
+    for (int i = 0; i < TYPE_BUCKETS; ++i)
+        if (histogram[i]) InterlockedAdd64(&g_typeHistogram[i], histogram[i]);
     if (newLoadObservation)
     {
         g_identityProcessedLoadSequence = loadSequence;
         g_identityLastReloadMatched = reloadMatched;
         g_identityLastReloadGenerationChanges = reloadGenerationChanges;
     }
-    for (int i = 0; i < MAX_IDENTITIES; i++)
-        if (g_identities[i].used && g_identities[i].active &&
-            g_identities[i].lastSeenTick != tick)
-        {
-            g_identities[i].missedObservations++;
-            if (g_identities[i].missedObservations >= IDENTITY_RETIRE_OBSERVATIONS)
-            {
-                g_identities[i].active = 0;
-                M1IdentityDirty();
-            }
-        }
+    LONG64 publish = StatsPerfNow();
+    RetireMissingFactories(tick);
     snapshot->confirmedLoadState = InterlockedCompareExchange64(&g_confirmedLoadState, 0, 0);
     snapshot->boundLoadState = g_boundLoadState;
     snapshot->pendingLoadState = g_pendingLoadState;
@@ -2539,6 +2665,7 @@ static void ObserveBuildings(BYTE* game, LONG64 tick)
 #endif
     }
     PublishSnapshot(snapshot);
+    StatsPerfFinish(PERF_M1, publish);
 }
 
 static void FinishElectricityCalibrationDispatch(void)
@@ -2610,6 +2737,7 @@ static void h_BuildingDispatch(void* game)
         return;
     }
     LONG64 tick = ++g_observationTick;
+    const LONG64 observationStart = StatsPerfNow();
     __try
     {
         ObserveBuildings((BYTE*)game, tick);
@@ -2641,7 +2769,7 @@ static void h_BuildingDispatch(void* game)
         // open. Own SEH: a fault disables only this lane. Skipped while no context is
         // active: the station pointers it would credit belong to the last one.
         if (g_statsRuntimeFeatures.stationServedFlow && g_snapshotScratch.activeLoadState)
-            StationServedFlowObserve(tick);
+            StatsPerfMeasure(PERF_SERVED, [&] { StationServedFlowObserve(tick); });
 #endif
     }
     __except (FaultFilter("stats M0.5 dispatcher observation", GetExceptionInformation()))
@@ -2670,6 +2798,7 @@ static void h_BuildingDispatch(void* game)
         InterlockedIncrement64(&g_observationFaults);
         InterlockedExchange(&g_observationEnabled, 0);
     }
+    StatsPerfPublish(observationStart, g_snapshotScratch.buildingCount);
 }
 
 static void DateFromDayOfYear(int dayOfYear, int* month, int* day)
@@ -3001,6 +3130,31 @@ static void PumpReporterLanes(void)
     DoJobTicketsReporterPump();
 }
 
+static void ReportPerformance()
+{
+    AcquireSRWLockExclusive(&g_statsPerfLock);
+    StatsPerfWindow window = g_statsPerf;
+    g_statsPerf = {};
+    ReleaseSRWLockExclusive(&g_statsPerfLock);
+    LARGE_INTEGER frequency;
+    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) return;
+    const double us = 1e6 / frequency.QuadPart;
+    const double perTick = window.ticks ? us / window.ticks : 0;
+    const LONG64* phase = window.sum.phase;
+    Logf("stats PERF ticks=%lld tick_avg_us=%.2f tick_max_us=%.2f buildings=%d vehicles=%d "
+         "m1_us=%.2f storage_us=%.2f station_us=%.2f served_us=%.2f mine_us=%.2f "
+         "heat_us=%.2f water_us=%.2f panels_us=%.2f tickets_us=%.2f "
+         "renders=%lld render_avg_us=%.2f render_max_us=%.2f",
+         window.ticks, window.total * perTick, window.maximum * us,
+         window.buildings, window.sum.vehicles, phase[PERF_M1] * perTick,
+         phase[PERF_STORAGE] * perTick, phase[PERF_STATION] * perTick,
+         phase[PERF_SERVED] * perTick, phase[PERF_MINE] * perTick,
+         phase[PERF_HEAT] * perTick, phase[PERF_WATER] * perTick,
+         phase[PERF_PANELS] * perTick, phase[PERF_TICKETS] * perTick,
+         window.renders, window.renders ? window.renderTotal * us / window.renders : 0,
+         window.renderMaximum * us);
+}
+
 static DWORD WINAPI ReporterThread(void*)
 {
     LONG64 previousCalls = 0;
@@ -3026,6 +3180,7 @@ static DWORD WINAPI ReporterThread(void*)
         DWORD now = GetTickCount();
         if ((LONG)(now - nextReport) < 0) continue;
         nextReport = now + g_reportMs;
+        ReportPerformance();
         LONG64 calls = InterlockedCompareExchange64(&g_dispatchCalls, 0, 0);
         LONG64 buildings = InterlockedCompareExchange64(&g_buildingsObserved, 0, 0);
         LogDiscovery("stats M0.5 EVIDENCE thread=%ld ticks=%lld window_ticks=%lld buildings_per_tick=%lld observed_buildings=%lld window_buildings=%lld invalid_buildings=%lld invalid_types=%lld faults=%lld observation_enabled=%ld thread_mismatches=%lld last_mismatch_thread=%ld",
@@ -3469,7 +3624,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* host, TsmPlugi
     StatsRenderSetTravelUnits(ConfigFloat("servedflow", "p70_units_per_hour", 114.0f),
                               ConfigFloat("servedflow", "despawn_hours", 5.0f));
     info->name = "stats";
-    info->version = "0.9.1-beta";
+    info->version = "0.9.2-beta";
     LoadSettings();
 #if STATS_FEAT_ELECTRICITY_PROBE
     if (g_statsRuntimeFeatures.electricityProbe) StatsElectricityProbeInit(host);

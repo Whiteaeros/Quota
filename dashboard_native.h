@@ -52,7 +52,9 @@ bool Compatible(unsigned char* dll)
 
 bool ResourceReady(void* pointer)
 {
-    return pointer && Readable(pointer, sizeof(void*));
+    if (!StatsSampleRange(pointer, sizeof(void*))) return false;
+    (void)*(const volatile ULONG_PTR*)pointer; // under NativeWindowQuad's SEH, before mutation
+    return true;
 }
 
 struct Quad
@@ -63,7 +65,7 @@ struct Quad
     SetTexture bind;
     DrawPanel draw;
 
-    bool Ready(bool closeButton)
+    __declspec(noinline) bool Ready(bool closeButton)
     {
         static int compatible; // only the immutable code checks, never the live resources
         if (!g_host || !g_host->engineModule || !g_exeBase || g_host->exeSize < Shaders + sizeof(void*)) return false;
@@ -73,22 +75,22 @@ struct Quad
 
         unsigned char* slot = g_exeBase + DB_GAME + (closeButton ? CloseButton : Big);
         panel = g_exeBase + Panel;
-        if (!Readable(slot, sizeof(void*)) || !Readable(g_exeBase + Shaders, sizeof(void*)) ||
-            !Readable(g_exeBase + DrawSlot, sizeof(void*)) || !Readable(panel, 0x6761)) return false;
+        if (!StatsSampleRange(slot, sizeof(void*)) || !StatsSampleRange(g_exeBase + Shaders, sizeof(void*)) ||
+            !StatsSampleRange(g_exeBase + DrawSlot, sizeof(void*)) || !StatsSampleRange(panel, 0x6761)) return false;
         texture = *(unsigned char**)slot;
         shaders = *(unsigned char**)(g_exeBase + Shaders);
         // Only our normal BeginDraw(NULL, false): panel's shader active, not accumulating a vertex batch.
         if (*(void**)panel != g_exeBase + Middle || *(void**)(panel + 0x278) != shaders || panel[0x30D] ||
-            !shaders || !Readable(shaders, 0x1B0) || *(void**)shaders != dll + ShaderTable ||
+            !shaders || !StatsSampleRange(shaders, 0x1B0) || *(void**)shaders != dll + ShaderTable ||
             !ResourceReady(*(void**)(shaders + 0x1A8))) return false;
         // GetTextureFileName: +26h. Load2DFromFileInMemory sets type 1 and creates the
         // shader resource view at +138h. Never bind a missing, recycled or lost texture.
-        if (!texture || !Readable(texture, 0x140) || *(void**)texture != dll + TextureTable ||
+        if (!texture || !StatsSampleRange(texture, 0x140) || *(void**)texture != dll + TextureTable ||
             *(unsigned*)(texture + 8) != 1 || !ResourceReady(*(void**)(texture + 0x138))) return false;
         static const char big[] = "editor/window_big.png", close[] = "editor/window_close.png";
         if (memcmp(texture + 0x26, closeButton ? close : big, closeButton ? sizeof(close) : sizeof(big))) return false;
 
-        if (!Readable(dll + TextureTable + 0x70, sizeof(void*))) return false;
+        if (!StatsSampleRange(dll + TextureTable + 0x70, sizeof(void*))) return false;
         bind = *(SetTexture*)(dll + TextureTable + 0x70);
         draw = *(DrawPanel*)(g_exeBase + DrawSlot);
         return (void*)bind == dll + Bind && (void*)draw == dll + Draw;
@@ -111,7 +113,7 @@ struct Quad
 };
 } // namespace NativePanel
 
-bool NativeWindowQuad(bool closeButton, float x, float y, float width, float height)
+__declspec(noinline) bool NativeWindowQuad(bool closeButton, float x, float y, float width, float height)
 {
     if (g_drawThread != GetCurrentThreadId() || !StatsDrawBatchIsOpen() ||
         !(width > 0 && height > 0) || !_finite(x) || !_finite(y) || !_finite(x + width) || !_finite(y + height)) return false;

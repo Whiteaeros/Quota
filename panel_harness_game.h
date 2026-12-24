@@ -121,6 +121,11 @@ void FakePrint(void*, void* font, float x, float y, unsigned long colour, const 
     va_end(arguments);
     AddText(font, x, y, colour, text, false);
 }
+// Simulate a fault in the game's text queue, after subject lookup succeeded.
+void FaultingPrint(void*, void*, float, float, unsigned long, const wchar_t*, ...)
+{
+    *(volatile int*)8 = 1;
+}
 void FakePrintNoArg(void*, void* font, float x, float y, unsigned long colour, const wchar_t* text)
 { AddText(font, x, y, colour, text, true); }
 void FakeSegment(void*, const GraphSegmentCommand* command)

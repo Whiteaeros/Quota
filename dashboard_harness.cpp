@@ -17,9 +17,23 @@
 
 // The tickets are made up here, for the longest there can be. wave3_harness.cpp opens the window over
 // real ones, by the button on the panel.
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include "stats_sample_range.h"
+
+// Count the cheap axis-slot checks as well as all host readability queries.
+static const void* g_axisSlot;
+static int g_axisSamples;
+static bool CountRange(const void* pointer, size_t bytes)
+{
+    if (pointer == g_axisSlot) ++g_axisSamples;
+    return StatsSampleRange(pointer, bytes);
+}
+#define StatsSampleRange CountRange
 #define DoJobTicketsCopySnapshot FakeTickets
 #include "stats_render.cpp" // deliberate: reach the renderer's static state
 #undef DoJobTicketsCopySnapshot
+#undef StatsSampleRange
 
 #include <stdarg.h>
 
@@ -74,10 +88,10 @@ bool Logged(const char* part)
     return false;
 }
 
-int g_axisQueries;
+int g_hostQueries;
 int Readable4(const void* pointer, size_t size)
 {
-    if (pointer == g_image + P_AXIS_FONT) ++g_axisQueries;
+    ++g_hostQueries;
     const char* at = (const char*)pointer;
     const char* end = at + size;
     while (at && at < end)
@@ -1139,11 +1153,14 @@ void Cadence()
     Fresh();
     Check("settings_read_no_history", g_reads == reads && g_laneReads == settingsLanes);
     Turn(DASHBOARD_TAB_ALERTS);
-    CloseIt();
+    Frame(93); // the closing frame itself would be due for a refresh
     reads = g_reads;
+    CloseIt();
+    const LONG64 timed = g_statsPerf.renders;
     const int texts = g_textCount;
     Frame(200);
     Check("lists_refresh_after_1500_ms_while_open", lazy && refreshed);
+    Check("idle_frames_and_input_skip_timing", timed == g_statsPerf.renders);
     Check("a_closed_window_does_nothing", g_reads == reads && texts == 0 && g_textCount == 0 && g_quadCount == 0 && g_barriers == 0);
 }
 
@@ -2143,7 +2160,9 @@ void Cost()
     LARGE_INTEGER rate, from, to;
     QueryPerformanceFrequency(&rate);
     double most[2] = {};
-    g_axisQueries = 0;
+    g_axisSlot = g_image + P_AXIS_FONT;
+    g_axisSamples = g_hostQueries = 0;
+    const LONG64 timed = g_statsPerf.renders;
     for (int i = 0; i < 40; ++i)
     {
         if (i & 1) g_time += 1500; // every other frame makes the list anew
@@ -2152,7 +2171,8 @@ void Cost()
         QueryPerformanceCounter(&to);
         most[i & 1] += (double)(to.QuadPart - from.QuadPart) * 1000.0 / (double)rate.QuadPart / 20.0;
     }
-    Check("axis_font_checked_once_per_frame", g_axisQueries == 40 && !g_drawSmallFont);
+    Check("axis_font_checked_once_per_frame", g_axisSamples == 40 && !g_drawSmallFont);
+    Check("only_open_frames_timed_without_page_queries", g_statsPerf.renders == timed + 40 && !g_hostQueries);
     printf("COST %d alerts: a frame %.3f ms, one that makes the list %.3f ms\n", Count(), most[0], most[1]);
     CloseIt();
 }
@@ -2845,6 +2865,61 @@ void Again() // as after a restart of the game
     Frame();
 }
 
+void RenderReadFaults()
+{
+    void* gone = VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+    if (!gone) { Check("render_fault_page", false); return; }
+    void*& axis = At<void*>(g_image, P_AXIS_FONT);
+    void* savedAxis = axis;
+    axis = gone;
+    const bool fallback = AxisFontOr(g_font[0]) == g_font[0];
+    axis = savedAxis;
+    void*& texture = At<void*>(g_image, P_WHITE_TEXTURE);
+    void* savedTexture = texture;
+    texture = gone;
+    const bool skipped = !GraphGlobalsReady();
+    texture = savedTexture;
+    Check("lost_render_resources_recover", fallback && skipped && GraphGlobalsReady() && AxisFontOr(g_font[0]) == savedAxis);
+
+    void**& begin = At<void**>(g_image + DB_GAME, g_wanted.buildingsBeginOffset);
+    void**& end = At<void**>(g_image + DB_GAME, g_wanted.buildingsEndOffset);
+    void** oldBegin = begin;
+    void** oldEnd = end;
+    begin = (void**)gone;
+    end = begin + 1;
+    Dash::IndexBuildings();
+    Dash::Destination destination = {};
+    Check("lost_building_vector_is_not_indexed", !Dash::g_indexed && !Dash::FindDestination(destination));
+    begin = &gone;
+    end = begin + 1;
+    Dash::IndexBuildings();
+    g_cameraCalls = g_hostQueries = 0;
+    Dash::JumpTo(gone, g_now.loadState);
+    Check("disappearing_target_cancels_jump", !g_cameraCalls && !g_hostQueries);
+    Check("disappearing_rows_and_clicks_are_skipped", Dash::Listed(gone) && !Dash::Eligible(gone) &&
+          !Dash::FindDestination(destination));
+    begin = oldBegin;
+    end = oldEnd;
+    Dash::IndexBuildings();
+
+    const int faults = g_faults;
+    const LONG64 timed = g_statsPerf.renders;
+    g_hostQueries = 0;
+    InterlockedExchange(&g_universalHook, 1);
+    OpenWindow(PF_DISTRIBUTION);
+    At<int>(g_window, W_WINDOW_KIND) = 1;
+    At<void*>(g_window, W_BUILDING) = gone;
+    DrawUniversalPanel(&g_gameObject, g_window);
+    Check("unrelated_windows_skip_subject_and_timing", g_faults == faults && g_statsPerf.renders == timed);
+    At<int>(g_window, W_WINDOW_KIND) = 0;
+    DrawUniversalPanel(&g_gameObject, g_window);
+    Check("wild_panel_reads_stay_guarded", g_faults == faults && StatsRenderUniversalHookState() == 1 &&
+          g_statsPerf.renders == timed && !g_hostQueries);
+    StatsRenderNoteWindowSubject("window", gone);
+    Check("subject_trace_fault_is_diagnostic_only", g_faults == faults + 1 && StatsRenderUniversalHookState() == 1);
+    VirtualFree(gone, 0, MEM_RELEASE);
+}
+
 void Faults()
 {
     Empty();
@@ -3192,6 +3267,7 @@ int main(int argc, char** argv)
         Cost();
         Dossier();
         Layouts();
+        RenderReadFaults();
         Faults();
         TwoThreads();
     }

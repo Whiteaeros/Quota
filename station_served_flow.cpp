@@ -5,7 +5,7 @@
 // predicate and design. Walks the validated vehicle registry every tick, keeps a
 // bounded per-consist tracking table, and credits per-station boarding/alighting
 // deltas into station_history's existing daily buckets. Read-only; all game reads
-// go through readablePtr inside the collector's own SEH.
+// use a cheap address-range check and a local SEH guard.
 #include "station_served_flow.h"
 #include "station_history.h"
 #include "tsm_abi.h"
@@ -15,11 +15,15 @@
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#include "stats_sample_range.h"
+#include "stats_index.h"
+#include "stats_perf.h"
 
 namespace
 {
 // Bounded, sim-thread-local state (no locks: single sim thread, same discipline
 // as the building dispatcher observation).
+#define SERVEDFLOW_TYPE_CAP 128    // distinct vehicle descriptors cached per walk
 #define SERVEDFLOW_TRACK_CAP 256   // concurrent docked consists tracked for deltas
 #define SERVEDFLOW_TALLY_CAP 128   // distinct stations logged per report interval
 
@@ -57,7 +61,6 @@ struct StationTally
     int dockedNow;      // docked consists at this station on the current tick
     double avgwSum;     // sum of current-tick avg onboard weights (loaded buses only)
     int avgwN;          // count contributing to avgwSum
-    int used;
 };
 
 static const TsmHost* g_host = NULL;
@@ -67,6 +70,18 @@ static long long g_lastReportTick = -1;    // SERVEDFLOW log throttle bookkeepin
 
 static TrackEntry g_track[SERVEDFLOW_TRACK_CAP];
 static StationTally g_tally[SERVEDFLOW_TALLY_CAP];
+static StatsIndex<SERVEDFLOW_TRACK_CAP> g_trackIndex;
+static StatsIndex<SERVEDFLOW_TALLY_CAP> g_tallyIndex;
+static int g_trackCount, g_tallyCount;
+
+struct VehicleType
+{
+    int transportType; // -1: unknown, do not filter the vehicle
+    int seats;         // 0: no usable seat capacity
+};
+static StatsIndex<SERVEDFLOW_TYPE_CAP> g_typeIndex;
+static VehicleType g_types[SERVEDFLOW_TYPE_CAP];
+static int g_typeCount;
 static long long g_tableOverflow = 0;      // tracking table full (cumulative)
 static long long g_tallyOverflow = 0;      // station tally full (cumulative)
 static long long g_unmatchedPushes = 0;    // AddServedFlow returned 0 (station not settled)
@@ -80,19 +95,34 @@ static long long g_carriedVisits = 0;      // visits closed and credited (cumula
 static long long g_carriedUnmatched = 0;   // AddCarriedThrough returned 0 (station not settled)
 static long long g_carriedAnomalies = 0;   // alighted > onboard-at-arrival (clamped to 0)
 
-static bool Readable(const void* pointer, size_t size)
+// Keep the load in a non-inlined callee of the SEH wrapper. With Clang's
+// asynchronous exceptions a plain inline load can escape the protected range.
+// Output is used only on success; a torn optional field cannot end the walk.
+template<class T> static __declspec(noinline) T LoadRaw(const void* address)
 {
-    return pointer && g_host && g_host->readablePtr && g_host->readablePtr(pointer, size) != 0;
+    return *(const volatile T*)address;
 }
 
-// Onboard passenger count = (vnorm+0x4B0 - vnorm+0x4A8)/8. Caller has validated
-// Readable(vnorm, span) covering both fields. -1 if the vector is malformed.
-static int ReadLoad(unsigned char* vnorm)
+template<class T> static __declspec(noinline) bool ReadField(const void* address, T* out)
 {
-    unsigned char* b = *(unsigned char**)(vnorm + g_config.loadBeginOffset);
-    unsigned char* e = *(unsigned char**)(vnorm + g_config.loadEndOffset);
-    ULONG_PTR lb = (ULONG_PTR)b, le = (ULONG_PTR)e;
-    if (b && e && le >= lb && ((le - lb) % sizeof(void*)) == 0)
+    if (!StatsSampleRange(address, sizeof(T))) return false;
+    __try { *out = LoadRaw<T>(address); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// Onboard passenger count = (vnorm+0x4B0 - vnorm+0x4A8)/8. Keep the vector
+// pointer with its count so both identity and commute reads use the same view.
+static int ReadLoad(unsigned char* vnorm, unsigned char** begin, bool* everyVehicleRead)
+{
+    unsigned char* end;
+    if (!ReadField(vnorm + g_config.loadBeginOffset, begin) ||
+        !ReadField(vnorm + g_config.loadEndOffset, &end))
+    {
+        *everyVehicleRead = false;
+        return -1;
+    }
+    ULONG_PTR lb = (ULONG_PTR)*begin, le = (ULONG_PTR)end;
+    if (*begin && end && le >= lb && ((le - lb) % sizeof(void*)) == 0)
     {
         ULONG_PTR l = (le - lb) / sizeof(void*);
         if (l <= 0x10000) return (int)l;
@@ -100,48 +130,50 @@ static int ReadLoad(unsigned char* vnorm)
     return -1;
 }
 
-// Primary type of a candidate station (target+0x318 -> typeDesc+0x368). -1 if any
-// deref is null/unreadable.
-static int TypeCodeOf(unsigned char* building)
+static bool PassengerStation(unsigned char* building)
 {
-    if (!building || !Readable(building + g_config.buildingTypeDescOffset, sizeof(void*)))
-        return -1;
-    unsigned char* typeDesc = *(unsigned char**)(building + g_config.buildingTypeDescOffset);
-    if (!typeDesc || !Readable(typeDesc + g_config.typeDescTypeOffset, sizeof(int)))
-        return -1;
-    return *(int*)(typeDesc + g_config.typeDescTypeOffset);
+    unsigned char* td;
+    int type;
+    return building && ReadField(building + g_config.buildingTypeDescOffset, &td) && td &&
+           ReadField(td + g_config.typeDescTypeOffset, &type) && type == (int)g_config.stationType;
 }
 
-// Copies the onboard list, or returns -1 if it is too long or cannot be read.
-static int ReadOnboard(unsigned char* vnorm, int load, void** out)
+static __declspec(noinline) void CopyOnboardRaw(void** out, unsigned char* begin, size_t bytes)
 {
-    unsigned char* begin = *(unsigned char**)(vnorm + g_config.loadBeginOffset);
-    if (load < 0 || load > SERVEDFLOW_ONBOARD_CAP ||
-        (load && !Readable(begin, (size_t)load * sizeof(void*)))) return -1;
-    if (load) memcpy(out, begin, (size_t)load * sizeof(void*));
-    return load;
+    memcpy(out, begin, bytes);
+}
+
+static __declspec(noinline) bool CopyOnboard(void** out, unsigned char* begin, int count)
+{
+    size_t bytes = (size_t)count * sizeof(void*);
+    if (!StatsSampleRange(begin, bytes)) return false;
+    __try { CopyOnboardRaw(out, begin, bytes); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 // Finite check without <float.h>: NaN fails x==x; +/-inf fail the magnitude bound.
 static bool IsFiniteF(float x) { return x == x && x <= 3.4e38f && x >= -3.4e38f; }
 
-// Seat capacity of a SINGLE passenger vehicle (VEHICLE_CAPACITY_RE.md, confirmed
-// live by the VEHPROBE loadfactor probe): td = *(void**)(v+0x1748); the vehicle is
-// a passenger vehicle iff *(int*)(td+0x8650) == 7; seats = (int)*(float*)(td+0x8654).
-// Returns -1 (fail closed -> no fill credited) on any unreadable deref, a
-// non-passenger transport type, or a non-finite / out-of-range seat count. The
-// caller has already validated Readable(v, span) with span >= vehTypeDesc+8.
-static int ReadSeatCapacity(unsigned char* v)
+// Validated by the load-factor probe. Cache the descriptor, never a vehicle:
+// many vehicles share it. Full table -> uncached read, not lost evidence.
+static VehicleType ReadVehicleType(unsigned char* vehicle)
 {
-    if (!Readable(v + g_config.vehTypeDescOffset, sizeof(void*))) return -1;
-    unsigned char* td = *(unsigned char**)(v + g_config.vehTypeDescOffset);
-    if (!td || !Readable(td + g_config.transportTypeOffset, sizeof(int))) return -1;
-    if (*(int*)(td + g_config.transportTypeOffset) != (int)g_config.passengerTransportType)
-        return -1;                                  // not a passenger vehicle
-    if (!Readable(td + g_config.capacityOffset, sizeof(float))) return -1;
-    float capacity = *(float*)(td + g_config.capacityOffset);
-    if (!IsFiniteF(capacity) || capacity < 1.0f || capacity > 100000.0f) return -1;
-    return (int)capacity;
+    VehicleType result = { -1, 0 };
+    unsigned char* td;
+    if (!ReadField(vehicle + g_config.vehTypeDescOffset, &td) || !td) return result;
+    int slot = g_typeIndex.find(td);
+    if (slot >= 0) return g_types[slot];
+    float capacity;
+    if (ReadField(td + g_config.transportTypeOffset, &result.transportType) &&
+        result.transportType == (int)g_config.passengerTransportType &&
+        ReadField(td + g_config.capacityOffset, &capacity) && IsFiniteF(capacity) &&
+        capacity >= 1.0f && capacity <= 100000.0f) result.seats = (int)capacity;
+    if (g_typeCount < SERVEDFLOW_TYPE_CAP)
+    {
+        g_typeIndex.put(td, g_typeCount);
+        g_types[g_typeCount++] = result;
+    }
+    return result;
 }
 
 // Labor-weight ladder: highest band whose ascending threshold <= t. Pure config
@@ -158,30 +190,18 @@ static float LadderWeight(float t)
 // +0x70 still counts toward avg travel; non-finite +0x70 persons are skipped from
 // both. *samplesOut gets the contributing count; *avgP70Out gets the mean raw
 // +0x70. Returns the mean weight (0 with 0 samples).
-static float ComputeAvgWeight(unsigned char* vnorm, int* samplesOut, float* avgP70Out)
+static float ComputeAvgWeight(void* const* onboard, int count, int* samplesOut, float* avgP70Out)
 {
-    *samplesOut = 0;
-    if (avgP70Out) *avgP70Out = 0.0f;
-    unsigned char* begin = *(unsigned char**)(vnorm + g_config.loadBeginOffset);
-    unsigned char* end   = *(unsigned char**)(vnorm + g_config.loadEndOffset);
-    ULONG_PTR lb = (ULONG_PTR)begin, le = (ULONG_PTR)end;
-    if (!begin || !end || le < lb || ((le - lb) % sizeof(void*)) != 0) return 0.0f;
-    unsigned long long onboard = (le - lb) / sizeof(void*);
-    if (onboard == 0 || onboard > 0x10000) return 0.0f;
-    if (!Readable(begin, (size_t)(le - lb))) return 0.0f;
-    unsigned long long sampleN = onboard < SERVEDFLOW_WEIGHT_SAMPLE_CAP
-        ? onboard : SERVEDFLOW_WEIGHT_SAMPLE_CAP;
+    int sampleN = count < SERVEDFLOW_WEIGHT_SAMPLE_CAP ? count : SERVEDFLOW_WEIGHT_SAMPLE_CAP;
     double wSum = 0.0, p70Sum = 0.0;
     int n = 0;
-    for (unsigned long long j = 0; j < sampleN; ++j)
+    for (int j = 0; j < sampleN; ++j)
     {
-        unsigned char* person = *(unsigned char**)(begin + j * sizeof(void*));
-        if (!person || !Readable(person + g_config.personCommuteOffset, sizeof(float)) ||
-            !Readable(person + g_config.personRoleFlagOffset, sizeof(int)))
-            continue;
-        float p70 = *(float*)(person + g_config.personCommuteOffset);
-        if (!IsFiniteF(p70)) continue; // skip non-finite from both averages
-        int role = *(int*)(person + g_config.personRoleFlagOffset);
+        unsigned char* person = (unsigned char*)onboard[j];
+        float p70;
+        int role;
+        if (!person || !ReadField(person + g_config.personCommuteOffset, &p70) || !IsFiniteF(p70) ||
+            !ReadField(person + g_config.personRoleFlagOffset, &role)) continue;
         wSum += (double)(role != 0 ? g_config.ladderWeight[0] : LadderWeight(p70));
         p70Sum += (double)p70;
         ++n;
@@ -196,65 +216,63 @@ static float ComputeAvgWeight(unsigned char* vnorm, int* samplesOut, float* avgP
 // is a type-1 station in 205/230 alighting events; +0x528 advances away at
 // drop-offs (only 150/230). Fallback: consist-normalized +0x528 when it is
 // type-1. Returns NULL if neither resolves to a type-1 passenger station.
-// vnorm has already been validated Readable for the full span, so the direct
-// field reads are safe; the route element deref is bounds-guarded + Readable.
 static unsigned char* ResolveStation(unsigned char* vnorm)
 {
-    unsigned char* rvbeg = *(unsigned char**)(vnorm + g_config.routeBeginOffset); // +0x680
-    unsigned char* rvend = *(unsigned char**)(vnorm + g_config.routeEndOffset);   // +0x688
-    int ridx = *(int*)(vnorm + g_config.routeIndexOffset);                        // +0x698
-    ULONG_PTR rb = (ULONG_PTR)rvbeg, re = (ULONG_PTR)rvend;
-    if (rvbeg && rvend && re >= rb && ((re - rb) % sizeof(void*)) == 0)
+    unsigned char *rvbeg, *rvend, *candidate;
+    int ridx;
+    if (ReadField(vnorm + g_config.routeBeginOffset, &rvbeg) && rvbeg &&
+        ReadField(vnorm + g_config.routeEndOffset, &rvend) && rvend &&
+        ReadField(vnorm + g_config.routeIndexOffset, &ridx))
     {
-        unsigned long long count = (re - rb) / sizeof(void*);
-        if (count <= 1024 && ridx >= 0 && (unsigned long long)ridx < count &&
-            Readable(rvbeg + (size_t)ridx * sizeof(void*), sizeof(void*)))
+        ULONG_PTR rb = (ULONG_PTR)rvbeg, re = (ULONG_PTR)rvend;
+        if (re >= rb && ((re - rb) % sizeof(void*)) == 0)
         {
-            unsigned char* rvAt = *(unsigned char**)(rvbeg + (size_t)ridx * sizeof(void*));
-            if (rvAt && TypeCodeOf(rvAt) == (int)g_config.stationType) return rvAt;
+            ULONG_PTR count = (re - rb) / sizeof(void*);
+            if (count <= 1024 && ridx >= 0 && (ULONG_PTR)ridx < count &&
+                ReadField(rvbeg + (size_t)ridx * sizeof(void*), &candidate) &&
+                PassengerStation(candidate)) return candidate;
         }
     }
-    unsigned char* s528 = *(unsigned char**)(vnorm + g_config.stationOffset);     // +0x528
-    if (s528 && TypeCodeOf(s528) == (int)g_config.stationType) return s528;
+    if (ReadField(vnorm + g_config.stationOffset, &candidate) && PassengerStation(candidate))
+        return candidate;
     return NULL;
 }
 
-static int TrackFind(void* vnorm)
+// A free slot, or (failing that) a stale one whose consist was not seen last
+// tick. A walk only refreshes slots, so each need be checked at most once.
+static int TrackClaim(long long tick, int* cursor)
 {
-    for (int i = 0; i < SERVEDFLOW_TRACK_CAP; ++i)
-        if (g_track[i].used && g_track[i].vehicle == vnorm) return i;
-    return -1;
-}
-
-// A free slot, or (failing that) a stale one whose consist was not seen last tick.
-static int TrackClaim(long long tick)
-{
-    int stale = -1;
-    for (int i = 0; i < SERVEDFLOW_TRACK_CAP; ++i)
+    if (g_trackCount < SERVEDFLOW_TRACK_CAP) return g_trackCount++;
+    while (*cursor < g_trackCount)
     {
-        if (!g_track[i].used) return i;
-        if (stale < 0 && g_track[i].lastTick < tick - 1) stale = i;
+        int i = (*cursor)++;
+        if (g_track[i].lastTick < tick - 1) return i;
     }
-    return stale;
+    return -1;
 }
 
 static void TallyBeginTick(void)
 {
-    for (int i = 0; i < SERVEDFLOW_TALLY_CAP; ++i)
-        if (g_tally[i].used) { g_tally[i].dockedNow = 0; g_tally[i].avgwSum = 0.0; g_tally[i].avgwN = 0; }
+    for (int i = 0; i < g_tallyCount; ++i)
+    {
+        g_tally[i].dockedNow = 0;
+        g_tally[i].avgwSum = 0.0;
+        g_tally[i].avgwN = 0;
+    }
 }
 
 // Bump the station's current-tick docked count and (when the bus has onboard
 // passengers, samples>0) fold its avg onboard weight into avgw_now.
 static void TallyBump(void* station, float avgWeight, int weightSamples)
 {
-    int slot = -1;
-    for (int i = 0; i < SERVEDFLOW_TALLY_CAP; ++i)
-        if (g_tally[i].used && g_tally[i].station == station) { slot = i; break; }
+    int slot = g_tallyIndex.find(station);
     if (slot < 0)
-        for (int i = 0; i < SERVEDFLOW_TALLY_CAP; ++i)
-            if (!g_tally[i].used) { g_tally[i].used = 1; g_tally[i].station = station; slot = i; break; }
-    if (slot < 0) { g_tallyOverflow++; return; }
+    {
+        if (g_tallyCount == SERVEDFLOW_TALLY_CAP) { g_tallyOverflow++; return; }
+        slot = g_tallyCount++;
+        g_tally[slot].station = station;
+        g_tallyIndex.put(station, slot);
+    }
     g_tally[slot].dockedNow++;
     if (weightSamples > 0) { g_tally[slot].avgwSum += (double)avgWeight; g_tally[slot].avgwN++; }
 }
@@ -305,13 +323,29 @@ static void CreditLoadChange(TrackEntry* e, int load, void* const* onboard, int 
         // Compare the people. Trusted only once this vehicle has been seen to carry the
         // same list from one tick to the next, or a list the game rebuilds every tick
         // would read as everybody getting off and on.
-        static bool matched[SERVEDFLOW_ONBOARD_CAP];
-        memset(matched, 0, sizeof(matched));
+        // Multiset intersection, not set membership: repeated pointers (even
+        // nulls) match only as often as they appear on BOTH ticks.
+        static StatsIndex<SERVEDFLOW_ONBOARD_CAP> remaining;
+        remaining.clear();
+        int nulls = 0;
+        for (int i = 0; i < onboardCount; ++i)
+        {
+            if (!onboard[i]) { ++nulls; continue; }
+            int count = remaining.find(onboard[i]);
+            remaining.put(onboard[i], count < 0 ? 1 : count + 1);
+        }
         kept = 0;
         for (int i = 0; i < e->onboardCount; ++i)
-            for (int j = 0; j < onboardCount; ++j)
-                if (!matched[j] && onboard[j] == e->onboard[i])
-                { matched[j] = true; ++kept; break; }
+        {
+            void* person = e->onboard[i];
+            if (!person)
+            {
+                if (nulls > 0) { --nulls; ++kept; }
+                continue;
+            }
+            int count = remaining.find(person);
+            if (count > 0) { remaining.put(person, count - 1); ++kept; }
+        }
     }
     int served = load - kept, alight = e->load - kept;
     e->load = load;
@@ -354,7 +388,7 @@ static void CreditDeparture(TrackEntry* e, int load, void* const* onboard, int o
 // departure edge the main loop cannot see - the loop `continue`s on such vehicles.
 static void CloseDepartedVisits(long long tick)
 {
-    for (int i = 0; i < SERVEDFLOW_TRACK_CAP; ++i)
+    for (int i = 0; i < g_trackCount; ++i)
         if (g_track[i].used && g_track[i].visitOpen && g_track[i].lastTick < tick)
             CloseVisit(&g_track[i]);
 }
@@ -363,7 +397,7 @@ static void CloseDepartedVisits(long long tick)
 // whatever it did in between with it.
 static void ReportVanishedVehicles(long long tick)
 {
-    for (int i = 0; i < SERVEDFLOW_TRACK_CAP; ++i)
+    for (int i = 0; i < g_trackCount; ++i)
         if (g_track[i].used && g_track[i].lastTick == tick - 1 && g_track[i].seenTick != tick)
             StationHistoryBoardingsUnknown(g_track[i].station, INT_MAX);
 }
@@ -376,26 +410,29 @@ static bool WalkAndMaybeLog(long long tick)
     unsigned char* base = g_config.exeBase;
     const void* beginSlot = base + g_config.registryBeginRva;
     const void* endSlot   = base + g_config.registryEndRva;
-    if (!Readable(beginSlot, sizeof(void*)) || !Readable(endSlot, sizeof(void*))) return false;
-    unsigned char** begin = *(unsigned char***)beginSlot;
-    unsigned char** end   = *(unsigned char***)endSlot;
+    unsigned char **begin, **end;
+    if (!ReadField(beginSlot, &begin) || !ReadField(endSlot, &end)) return false;
     if (!begin && !end) return true; // no vehicles, so nobody boarded one
     if (!begin || !end) return false;
     ULONG_PTR a = (ULONG_PTR)begin, b = (ULONG_PTR)end;
     if (b < a || ((b - a) % sizeof(void*)) != 0) return false;
     unsigned long long count = (unsigned long long)((b - a) / sizeof(void*));
     if (count > g_config.countCap) return false;
-    if (count && !Readable(begin, (size_t)(b - a))) return false;
+    if (count && !StatsSampleRange(begin, (size_t)(b - a))) return false;
+    StatsPerfTickData.vehicles = (int)count;
 
     size_t span = (size_t)g_config.vehicleSize;
     if (span < (size_t)g_config.loadEndOffset + sizeof(void*))
         span = (size_t)g_config.loadEndOffset + sizeof(void*);
     // Bus fill reads the per-vehicle type-descriptor pointer at +0x1748; make sure
-    // the single Readable(v, span) gate up front actually covers it.
+    // up-front vehicle range gate covers it.
     if (g_config.busFillEnabled &&
         span < (size_t)g_config.vehTypeDescOffset + sizeof(void*))
         span = (size_t)g_config.vehTypeDescOffset + sizeof(void*);
 
+    g_typeIndex.clear();
+    g_typeCount = 0;
+    int staleCursor = 0;
     TallyBeginTick();
     int dockedThisTick = 0;
     bool everyVehicleRead = true;
@@ -403,48 +440,57 @@ static bool WalkAndMaybeLog(long long tick)
 
     for (unsigned long long i = 0; i < count; ++i)
     {
-        unsigned char* v = begin[i];
+        unsigned char *v, *parent;
+        if (!ReadField(begin + i, &v)) return false; // lost the registry itself
         if (!v) continue;
-        if (!Readable(v, span)) { everyVehicleRead = false; continue; }
-
-        unsigned char* parent = *(unsigned char**)(v + g_config.parentOffset);
+        if (!StatsSampleRange(v, span) || !ReadField(v + g_config.parentOffset, &parent))
+        { everyVehicleRead = false; continue; }
         unsigned char* vnorm = parent ? parent : v;
-        if (parent && !Readable(parent, span)) { everyVehicleRead = false; continue; }
+        if (parent && !StatsSampleRange(parent, span)) { everyVehicleRead = false; continue; }
 
-        // One-time diagnostic: flag the untested train/consist path. On the test
-        // map nparent=0 so this should never fire; if it does, load may be per-car
-        // (read from vnorm=parent here) and could need summation across cars.
+        // A former consist head can still be listed as a freight single. It
+        // hasn't vanished, even though we no longer sample its passenger list.
+        int idx = g_trackIndex.find(vnorm);
+        if (idx >= 0) g_track[idx].seenTick = tick;
+
+        // Filter known non-passenger singles before accessing their passenger
+        // or route vectors. Never rule a consist out by one car's descriptor,
+        // nor require optional bus-fill metadata for boarding evidence.
+        VehicleType type = { -1, 0 };
+        if (g_config.busFillEnabled && !parent)
+        {
+            type = ReadVehicleType(v);
+            if (type.transportType >= 0 && type.transportType != (int)g_config.passengerTransportType)
+                continue;
+        }
+        bool credited = idx >= 0 && g_track[idx].lastTick == tick;
+
+        // No phase gate: alightings occur at phase 0 and 2. Read the list
+        // itself only for a visit or a just-departed vehicle's final delta.
+        unsigned char* passengers = NULL;
+        int load = credited ? g_track[idx].load : ReadLoad(vnorm, &passengers, &everyVehicleRead);
         if (parent && InterlockedCompareExchange(&g_consistLogged, 1, 0) == 0)
             g_host->log("stats SERVEDFLOW CONSIST_OBSERVED vnorm=%p child=%p load=%d",
-                        (void*)vnorm, (void*)v, ReadLoad(vnorm));
-
-        // Runtime-validated attribution: the CURRENT servicing station is
-        // route_vec[ridx] (fallback +0x528), gated to type-1. NO phase gate --
-        // alightings occur at phase 0 and 2, so requiring phase!=0 discarded them;
-        // the load DELTA is the event signal (load holds steady between stops).
-        int load = ReadLoad(vnorm);
-        int onboardCount = ReadOnboard(vnorm, load, onboard);
-        int idx = TrackFind(vnorm);
-        if (idx >= 0) g_track[idx].seenTick = tick;
+                        (void*)vnorm, (void*)v, load);
+        if (credited) continue; // same consist already credited
         unsigned char* target = load < 0 ? NULL : ResolveStation(vnorm);
-        if (!target) // malformed passenger vector, or no type-1 station -> no attribution
+        if (!target && (idx < 0 || g_track[idx].lastTick != tick - 1)) continue;
+        int copied = load;
+        if (load > SERVEDFLOW_ONBOARD_CAP)
+            copied = target && g_config.adjustedWorkersEnabled ? SERVEDFLOW_WEIGHT_SAMPLE_CAP : 0;
+        if (copied > 0 && !CopyOnboard(onboard, passengers, copied)) copied = 0;
+        int onboardCount = copied == load ? load : -1; // unavailable: count net only
+        if (!target)
         {
-            if (idx >= 0) CreditDeparture(&g_track[idx], load, onboard, onboardCount, tick);
+            CreditDeparture(&g_track[idx], load, onboard, onboardCount, tick);
             continue;
         }
 
-        // This tick's avg onboard commute weight AND avg raw +0x70 (for adjusted-
-        // workers and avg-travel). Computed once per consist; used to update the
-        // baseline AFTER crediting.
         int curSamples = 0;
         float curAvgWeight = 0.0f, curAvgP70 = 0.0f;
-        if (g_config.adjustedWorkersEnabled)
-            curAvgWeight = ComputeAvgWeight(vnorm, &curSamples, &curAvgP70);
+        if (g_config.adjustedWorkersEnabled && copied > 0)
+            curAvgWeight = ComputeAvgWeight(onboard, copied, &curSamples, &curAvgP70);
 
-        // Delta engine, keyed by consist (vnorm) with per-tick dedup. Baseline
-        // resets when the RESOLVED station changes (new visit) or tick-continuity
-        // breaks, so no delta ever spans a visit or a station change.
-        if (idx >= 0 && g_track[idx].lastTick == tick) continue; // same consist already done this tick
         if (idx >= 0)
         {
             TrackEntry* e = &g_track[idx];
@@ -483,13 +529,18 @@ static bool WalkAndMaybeLog(long long tick)
         else
         {
             StationHistoryBoardingsUnknown(target, load); // first sight: nothing to compare with
-            int slot = TrackClaim(tick);
+            int slot = TrackClaim(tick, &staleCursor);
             if (slot < 0) { g_tableOverflow++; continue; } // table full of live visits
             TrackEntry* e = &g_track[slot];
             // A recycled STALE slot may still hold the previous consist's open
             // visit; close it (crediting its own station) before the slot changes
             // owner, so a visit is never silently dropped or mis-attributed.
-            if (e->used) CloseVisit(e);
+            if (e->used)
+            {
+                CloseVisit(e);
+                g_trackIndex.erase(e->vehicle);
+            }
+            g_trackIndex.put(vnorm, slot);
             e->vehicle = vnorm;
             e->station = target;
             e->load = load;
@@ -517,7 +568,7 @@ static bool WalkAndMaybeLog(long long tick)
             if (parent) ++g_fillConsistSkipped;
             else
             {
-                int capacity = ReadSeatCapacity(v);
+                int capacity = type.seats;
                 if (capacity <= 0) ++g_fillNoCapacity;
                 else
                 {
@@ -544,14 +595,10 @@ static bool WalkAndMaybeLog(long long tick)
     // plus a summary. Reading back keeps station_history the single source of truth.
     if (g_lastReportTick < 0 || (tick - g_lastReportTick) >= (long long)g_config.reportEveryTicks)
     {
-        int trackedInUse = 0;
-        for (int i = 0; i < SERVEDFLOW_TRACK_CAP; ++i) if (g_track[i].used) ++trackedInUse;
-
         int stations = 0;
         double totServed = 0.0, totAlight = 0.0;
-        for (int i = 0; i < SERVEDFLOW_TALLY_CAP; ++i)
+        for (int i = 0; i < g_tallyCount; ++i)
         {
-            if (!g_tally[i].used) continue;
             char name[STORAGE_DEFINITION_CAPACITY];
             name[0] = 0;
             int serial = -1;
@@ -601,12 +648,14 @@ static bool WalkAndMaybeLog(long long tick)
                     "adj_unmatched=%lld fill_credited=%lld fill_unmatched=%lld "
                     "fill_nocap=%lld fill_consist_skipped=%lld carried_visits_total=%lld "
                     "carried_unmatched=%lld carried_anomalies=%lld unexplained_losses=%lld",
-                    tick, stations, totServed, totAlight, trackedInUse, dockedThisTick,
+                    tick, stations, totServed, totAlight, g_trackCount, dockedThisTick,
                     g_tableOverflow, g_tallyOverflow, g_unmatchedPushes, g_adjUnmatched,
                     g_fillCredited, g_fillUnmatched, g_fillNoCapacity, g_fillConsistSkipped,
                     g_carriedVisits, g_carriedUnmatched, g_carriedAnomalies,
                     StationHistoryUnexplainedLosses());
 
+        g_tallyIndex.clear();
+        g_tallyCount = 0;
         memset(g_tally, 0, sizeof(g_tally)); // fresh interval
         g_lastReportTick = tick;
     }
@@ -655,6 +704,10 @@ void StationServedFlowReset(void)
 {
     // Open carried-past visits are DROPPED, not credited: a reset is a seam
     // (save/generation change), and a visit's arrival baseline was taken before it.
+    g_trackIndex.clear();
+    g_tallyIndex.clear();
+    g_typeIndex.clear();
+    g_trackCount = g_tallyCount = g_typeCount = 0;
     memset(g_track, 0, sizeof(g_track));
     memset(g_tally, 0, sizeof(g_tally));
 }

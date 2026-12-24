@@ -11,6 +11,7 @@
 #include "history_persistence.h"
 
 #define SAVE_TRACE_CAPACITY 4096
+#define SAVE_PATH_LIMIT 511
 #define SAVE_FOLDER_CAPACITY 80
 #define SAVE_LEAF_CAPACITY 64
 #define SAVE_SENTINEL_BUILDINGS 0x1
@@ -275,8 +276,8 @@ template<typename C> static bool ParseSavePath(const C* path, char* folder, char
     __try
     {
         size_t length = 0;
-        while (length < 511 && path[length]) length++;
-        if (!length || length == 511) return false;
+        while (length < SAVE_PATH_LIMIT && path[length]) length++;
+        if (!length || length == SAVE_PATH_LIMIT) return false;
 
         for (size_t first = 0; first < length; first++)
         {
@@ -1063,11 +1064,37 @@ static StatsFopen nextEngineFopen;
 static StatsFopenS nextEngineFopenS;
 static StatsWfopen nextEngineWfopen;
 
-#define SAVE_DETOUR_BODY(API, PATH, ACCESS, CALL, OK) \
-    auto result = (CALL);                              \
-    DWORD after = GetLastError();                      \
-    PublishSaveEvent(API, PATH, ACCESS, (OK), after);  \
-    SetLastError(after);                               \
+// Both roots accepted by ParseSavePath (save and saved_last) contain this
+// ASCII substring, even in a relative path. Leave component, slash, slot and
+// leaf checks to the parser. Do not read past a NUL or the parser's limit.
+template<typename C> static __declspec(noinline) bool ContainsSave(const volatile C* path)
+{
+    for (size_t i = 0; i + 3 < SAVE_PATH_LIMIT; ++i)
+    {
+        C c = path[i];
+        if (!c) break;
+        if ((c == 's' || c == 'S') && SaveLower(SaveAscii(path[i + 1])) == 'a' &&
+            SaveLower(SaveAscii(path[i + 2])) == 'v' && SaveLower(SaveAscii(path[i + 3])) == 'e')
+            return true;
+    }
+    return false;
+}
+
+// The target may have failed on an invalid path. Keep every speculative
+// read in a separate call inside SEH, including in optimized builds.
+template<typename C> static __declspec(noinline) bool MightBeSavePath(const C* path)
+{
+    if (!path) return false;
+    __try { return ContainsSave(path); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+#define SAVE_DETOUR_BODY(API, PATH, ACCESS, CALL, OK)      \
+    auto result = (CALL);                                   \
+    DWORD after = GetLastError();                           \
+    if (MightBeSavePath(PATH))                              \
+        PublishSaveEvent(API, PATH, ACCESS, (OK), after);   \
+    SetLastError(after);                                    \
     return result
 
 static HANDLE WINAPI StatsExeCreateFileW(LPCWSTR p, DWORD a, DWORD s, LPSECURITY_ATTRIBUTES sa,

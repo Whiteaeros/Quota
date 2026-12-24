@@ -8,6 +8,8 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "stats_sample_range.h"
+#include "stats_index.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -23,8 +25,7 @@ static void* g_dispatchGame = NULL;
 static long long g_dispatchTick = 0;
 static volatile LONG g_dispatchActive = 0;
 #define HEATTX_BUILDING_SNAPSHOT_CAP 8192
-static void* g_buildingSnapshot[HEATTX_BUILDING_SNAPSHOT_CAP];
-static unsigned long long g_buildingsCount = 0;
+static StatsIndex<HEATTX_BUILDING_SNAPSHOT_CAP> g_buildingSnapshot;
 static long long g_lastReportTick = -1;
 
 #define HEATTX_DETAIL_CAP 16
@@ -120,7 +121,7 @@ static volatile LONG64 g_detailOverflow = 0;
 static double g_expectedPositiveQuantity = 0.0; // sim-thread only
 static double g_expectedNegativeQuantity = 0.0;
 
-static bool Readable(const void* pointer, size_t size)
+static bool RootReadable(const void* pointer, size_t size)
 {
     return pointer && g_host && g_host->readablePtr &&
         g_host->readablePtr(pointer, size) != 0;
@@ -134,7 +135,7 @@ static bool Finite(float value)
 static bool ReadName(const unsigned char* source, char* output, size_t capacity)
 {
     output[0] = 0;
-    if (!source || capacity < 2 || !Readable(source, capacity)) return false;
+    if (!source || capacity < 2 || !StatsSampleRange(source, capacity)) return false;
     size_t i = 0;
     for (; i + 1 < capacity; ++i)
     {
@@ -224,27 +225,24 @@ static void LogRejects(long long tick)
         Counter(&g_reject[REJ_FAULT]));
 }
 
-static void ObserveGuarded(void* gamePointer, void* summaryPointer,
+static __declspec(noinline) void ObserveGuarded(void* gamePointer, void* summaryPointer,
                            void* buildingPointer, int callsite)
 {
 #define FAIL_CALL(reason) do { Fail((reason), callsite, gamePointer, buildingPointer, summaryPointer); return; } while (0)
     if (!InterlockedCompareExchange(&g_dispatchActive, 0, 0)) FAIL_CALL(REJ_OBSERVE_INACTIVE);
     if (GetCurrentThreadId() != g_dispatchThread) FAIL_CALL(REJ_THREAD_MISMATCH);
     if (!gamePointer) FAIL_CALL(REJ_GAME_NULL);
-    if (!Readable(gamePointer, 1)) FAIL_CALL(REJ_GAME_UNREADABLE);
+    if (!StatsSampleRange(gamePointer, 1)) FAIL_CALL(REJ_GAME_UNREADABLE);
     if (gamePointer != g_dispatchGame) FAIL_CALL(REJ_GAME_MISMATCH);
     if (callsite != 1 && callsite != 2) FAIL_CALL(REJ_CALLSITE_INVALID);
     if (!buildingPointer) FAIL_CALL(REJ_BUILDING_NULL);
-    bool registered = false;
-    for (unsigned long long i = 0; i < g_buildingsCount; ++i)
-        if (g_buildingSnapshot[i] == buildingPointer) { registered = true; break; }
-    if (!registered) FAIL_CALL(REJ_R15_NOT_REGISTERED);
+    if (g_buildingSnapshot.find(buildingPointer) < 0) FAIL_CALL(REJ_R15_NOT_REGISTERED);
     unsigned char* building = (unsigned char*)buildingPointer;
-    if (!Readable(building + g_config.buildingTypeDescOffset, sizeof(void*)))
+    if (!StatsSampleRange(building + g_config.buildingTypeDescOffset, sizeof(void*)))
         FAIL_CALL(REJ_TYPEDESC_SLOT_UNREADABLE);
     unsigned char* typeDesc = *(unsigned char**)(building + g_config.buildingTypeDescOffset);
     if (!typeDesc) FAIL_CALL(REJ_TYPEDESC_NULL);
-    if (!Readable(typeDesc + g_config.typeDescTypeOffset, sizeof(int)))
+    if (!StatsSampleRange(typeDesc + g_config.typeDescTypeOffset, sizeof(int)))
         FAIL_CALL(REJ_TYPE_UNREADABLE);
     int type = *(int*)(typeDesc + g_config.typeDescTypeOffset);
     InterlockedIncrement64(&g_applyCalls);
@@ -258,7 +256,7 @@ static void ObserveGuarded(void* gamePointer, void* summaryPointer,
     if (!summaryPointer) FAIL_CALL(REJ_SUMMARY_NULL);
     unsigned char* summary = (unsigned char*)summaryPointer;
     unsigned offset = g_config.summaryVectorOffset;
-    if (!Readable(summary + offset, sizeof(void*) * 3))
+    if (!StatsSampleRange(summary + offset, sizeof(void*) * 3))
         FAIL_CALL(REJ_SUMMARY_SLOTS_UNREADABLE);
     unsigned char* begin = *(unsigned char**)(summary + offset);
     unsigned char* end = *(unsigned char**)(summary + offset + sizeof(void*));
@@ -279,7 +277,7 @@ static void ObserveGuarded(void* gamePointer, void* summaryPointer,
     if (count > g_config.summaryRecordCap) FAIL_CALL(REJ_SUMMARY_OVER_CAP);
     if (((c - a) % stride) != 0) FAIL_CALL(REJ_SUMMARY_CAPACITY_MISALIGNED);
     if ((c - a) / stride > g_config.summaryRecordCap) FAIL_CALL(REJ_SUMMARY_CAPACITY_OVER_CAP);
-    if (count && !Readable(begin, (size_t)(b - a)))
+    if (count && !StatsSampleRange(begin, (size_t)(b - a)))
         FAIL_CALL(REJ_SUMMARY_ARRAY_UNREADABLE);
 
     Detail local = {};
@@ -289,7 +287,7 @@ static void ObserveGuarded(void* gamePointer, void* summaryPointer,
     if (!ReadName(typeDesc + g_config.typeDescNameOffset,
                   local.definition, sizeof(local.definition)))
         FAIL_CALL(REJ_DEFINITION_UNREADABLE);
-    if (!Readable(building + g_config.serializationIndexOffset, sizeof(int)))
+    if (!StatsSampleRange(building + g_config.serializationIndexOffset, sizeof(int)))
         FAIL_CALL(REJ_SERIAL_UNREADABLE);
     local.serial = *(int*)(building + g_config.serializationIndexOffset);
     strcpy_s(local.summary, sizeof(local.summary), "[");
@@ -301,7 +299,7 @@ static void ObserveGuarded(void* gamePointer, void* summaryPointer,
         if (!Finite(amount)) FAIL_CALL(REJ_RECORD_AMOUNT_NONFINITE);
         unsigned char* resource = *(unsigned char**)(record + sizeof(void*));
         if (!resource) FAIL_CALL(REJ_RECORD_RESOURCE_NULL);
-        if (!Readable(resource, 64)) FAIL_CALL(REJ_RECORD_RESOURCE_UNREADABLE);
+        if (!StatsSampleRange(resource, 64)) FAIL_CALL(REJ_RECORD_RESOURCE_UNREADABLE);
         char name[64];
         if (!ReadName(resource + g_config.typeDescNameOffset, name, sizeof(name)))
             FAIL_CALL(REJ_RECORD_NAME_UNREADABLE);
@@ -361,8 +359,7 @@ bool HeatTransactionProbeInit(const TsmHost* host,
     g_dispatchThread = 0;
     g_dispatchGame = NULL;
     g_dispatchTick = 0;
-    g_buildingsCount = 0;
-    memset(g_buildingSnapshot, 0, sizeof(g_buildingSnapshot));
+    g_buildingSnapshot.clear();
     g_lastReportTick = -1;
     g_detailCount = 0;
     memset(g_detail, 0, sizeof(g_detail));
@@ -377,7 +374,33 @@ void HeatTransactionProbeSetHookInstalled(int installed)
     if (!installed) Fail(REJ_HOOK_UNAVAILABLE);
 }
 
-void HeatTransactionProbeBeginDispatch(void* game, long long tick)
+static __declspec(noinline) void SnapshotRegistry(void* game)
+{
+    if (!game) { Fail(REJ_BEGIN_GAME_NULL, 0, game); return; }
+    if (!RootReadable(game, 1)) { Fail(REJ_BEGIN_GAME_UNREADABLE, 0, game); return; }
+    unsigned char* g = (unsigned char*)game;
+    if (!RootReadable(g + g_config.buildingsBeginOffset, sizeof(void*)) ||
+        !RootReadable(g + g_config.buildingsEndOffset, sizeof(void*)))
+    { Fail(REJ_REGISTRY_SLOTS_UNREADABLE, 0, game); return; }
+    unsigned char** begin = *(unsigned char***)(g + g_config.buildingsBeginOffset);
+    unsigned char** end = *(unsigned char***)(g + g_config.buildingsEndOffset);
+    if (!begin || !end) { Fail(REJ_REGISTRY_NULL, 0, game); return; }
+    ULONG_PTR a = (ULONG_PTR)begin, b = (ULONG_PTR)end;
+    if (b < a) { Fail(REJ_REGISTRY_ORDER, 0, game); return; }
+    if (((b - a) % sizeof(void*)) != 0)
+    { Fail(REJ_REGISTRY_MISALIGNED, 0, game); return; }
+    unsigned long long count = (b - a) / sizeof(void*);
+    if (count > g_config.buildingsCountCap)
+    { Fail(REJ_REGISTRY_OVER_CAP, 0, game); return; }
+    if (count && !RootReadable(begin, (size_t)(b - a)))
+    { Fail(REJ_REGISTRY_ARRAY_UNREADABLE, 0, game); return; }
+    for (unsigned long long i = 0; i < count; ++i)
+        g_buildingSnapshot.put(begin[i], (int)i);
+    InterlockedExchange(&g_dispatchActive, 1);
+    InterlockedIncrement64(&g_dispatches);
+}
+
+__declspec(noinline) void HeatTransactionProbeBeginDispatch(void* game, long long tick)
 {
     if (!g_config.enabled || InterlockedCompareExchange(&g_disabled, 0, 0)) return;
     if (!InterlockedCompareExchange(&g_hookInstalled, 0, 0))
@@ -389,29 +412,7 @@ void HeatTransactionProbeBeginDispatch(void* game, long long tick)
     g_dispatchTick = tick;
     __try
     {
-        if (!game) { Fail(REJ_BEGIN_GAME_NULL, 0, game); return; }
-        if (!Readable(game, 1)) { Fail(REJ_BEGIN_GAME_UNREADABLE, 0, game); return; }
-        unsigned char* g = (unsigned char*)game;
-        if (!Readable(g + g_config.buildingsBeginOffset, sizeof(void*)) ||
-            !Readable(g + g_config.buildingsEndOffset, sizeof(void*)))
-        { Fail(REJ_REGISTRY_SLOTS_UNREADABLE, 0, game); return; }
-        unsigned char** begin = *(unsigned char***)(g + g_config.buildingsBeginOffset);
-        unsigned char** end = *(unsigned char***)(g + g_config.buildingsEndOffset);
-        if (!begin || !end) { Fail(REJ_REGISTRY_NULL, 0, game); return; }
-        ULONG_PTR a = (ULONG_PTR)begin, b = (ULONG_PTR)end;
-        if (b < a) { Fail(REJ_REGISTRY_ORDER, 0, game); return; }
-        if (((b - a) % sizeof(void*)) != 0)
-        { Fail(REJ_REGISTRY_MISALIGNED, 0, game); return; }
-        unsigned long long count = (b - a) / sizeof(void*);
-        if (count > g_config.buildingsCountCap)
-        { Fail(REJ_REGISTRY_OVER_CAP, 0, game); return; }
-        if (count && !Readable(begin, (size_t)(b - a)))
-        { Fail(REJ_REGISTRY_ARRAY_UNREADABLE, 0, game); return; }
-        g_buildingsCount = count;
-        for (unsigned long long i = 0; i < count; ++i)
-            g_buildingSnapshot[i] = begin[i];
-        InterlockedExchange(&g_dispatchActive, 1);
-        InterlockedIncrement64(&g_dispatches);
+        SnapshotRegistry(game);
     }
     __except (g_host->faultFilter("stats HEATTXPROBE building-registry snapshot",
                                   GetExceptionInformation()))
@@ -420,7 +421,7 @@ void HeatTransactionProbeBeginDispatch(void* game, long long tick)
     }
 }
 
-void HeatTransactionProbeObserve(void* game, void* summary, void* r15Building,
+__declspec(noinline) void HeatTransactionProbeObserve(void* game, void* summary, void* r15Building,
                                  int callsite)
 {
     if (!g_config.enabled || InterlockedCompareExchange(&g_disabled, 0, 0)) return;
@@ -443,8 +444,7 @@ void HeatTransactionProbeEndDispatch(long long tick)
     { Fail(REJ_END_THREAD_MISMATCH); return; }
     InterlockedExchange(&g_dispatchActive, 0);
     g_dispatchGame = NULL;
-    g_buildingsCount = 0;
-    memset(g_buildingSnapshot, 0, sizeof(g_buildingSnapshot));
+    g_buildingSnapshot.clear();
     bool report = g_lastReportTick < 0 ||
         (unsigned long long)(tick - g_lastReportTick) >= g_config.reportEveryTicks;
     if (!report) return;
