@@ -1,0 +1,6 @@
+# The loader reads stats.ini through GetPrivateProfileString; stats reads translation
+# files byte for byte: CRLF, no BOM, whatever core.autocrlf says on the machine that
+# checked them out.
+stats.ini text eol=crlf
+stats_strings.ini text eol=crlf
+lang/*.ini text eol=crlf

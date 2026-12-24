@@ -1,0 +1,7 @@
+# Build output
+build/
+
+# Python bytecode from the validate_* / test_validate_* scripts
+__pycache__/
+*.pyc
+build-out/
