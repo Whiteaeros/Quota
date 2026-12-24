@@ -60,21 +60,22 @@ Every feature and tooltip switch lives in `plugins/stats.ini` under `[features]`
 ## Requirements & Install
 
 - **Game:** *Workers & Resources: Soviet Republic* 64-bit, **v1.2.0.9** (24 November 2026 build, `SOVIET64.exe` SHA-256 `3eb4649c01c6a4e01f86ace3bd8135d6359ec3774cf93e17ab69c0f1b65e6d28`). Quota verifies expected machine-code bytes at its hook sites before attaching and refuses to hook if they do not match.
-- **Loader:** [TesmioLoader](https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177) **v0.3.4+** (plugin API 3) by MaxLegend, installed separately.
+- **Loader:** [TesmioLoader](https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177) **v0.3.4+** (including **v0.4.6**, plugin API 3–4) by MaxLegend, installed separately.
 
-1. Install TesmioLoader following its own instructions so you have `SovietRepublic/tesmioloader/`.
-2. **Important:** TesmioLoader ships three of its own plugins enabled by default (`resources.dll`, `deposits.dll`, `depletion.dll`), two of which modify saves permanently. If you only want Quota, remove those three DLLs from `tesmioloader/build/plugins/` before loading your save.
-3. Download the latest release zip (or subscribe on Steam Workshop) and copy the entire `plugins/` contents into `SovietRepublic/tesmioloader/build/plugins/`:
+1. Install TesmioLoader following its own instructions so `tesmiolauncher.exe` and its `plugins/` folder are in place.
+   - **TesmioLoader v0.4.x (current):** `plugins/` sits directly next to `tesmiolauncher.exe` (usually `SovietRepublic/plugins/` or `SovietRepublic/tesmioloader/plugins/`).
+   - **Older TesmioLoader v0.3.x:** `SovietRepublic/tesmioloader/build/plugins/`. *(Note: older 0.3.x installs shipped `resources.dll`, `deposits.dll`, and `depletion.dll` enabled by default, two of which modify saves permanently — remove those three DLLs if you have them and only want Quota. TesmioLoader v0.4.6+ ships clean with no bundled plugins.)*
+2. Download the latest release zip (or subscribe on Steam Workshop) and copy the entire `plugins/` contents into your TesmioLoader `plugins/` folder:
    ```text
    plugins/stats.dll
    plugins/stats.ini
    plugins/stats_strings.ini
    plugins/lang/{en,ru,pl,de,zh_cn}.ini
    ```
-4. Launch the game through `tesmiolauncher.exe` with Steam running. Press **F8** for the dashboard or click any supported building.
+3. Launch the game through `tesmiolauncher.exe` with Steam running. Press **F8** for the dashboard or click any supported building.
 
 ### Save safety & uninstall
-Quota **never writes into your save files** and **never alters simulation state**. History is stored separately as plain text under `tesmioloader/build/stats/`. The only file written on user action is `stats.ini` when you click **Save** in F8 Settings. To uninstall, delete the copied files above plus `tesmioloader/build/stats/`; your saves load normally without the plugin.
+Quota **never writes into your save files** and **never alters simulation state**. History is stored separately as plain text inside the `stats/` folder next to `tesmiolauncher.exe`. The only file written on user action is `stats.ini` when you click **Save** in F8 Settings. To uninstall, delete the copied files above plus that `stats/` folder; your saves load normally without the plugin.
 
 ---
 
