@@ -232,7 +232,13 @@ void InitCode()
     memcpy(g_image + DB_HOVER_TEXT_CHECK, Dash::kHoverText, sizeof(Dash::kHoverText));
     memcpy(g_image + DB_HOVER_BUILDING_CHECK, Dash::kHoverBuilding, sizeof(Dash::kHoverBuilding));
     memcpy(g_image + DB_INTERFACE_CHECK, Dash::kInterface, sizeof(Dash::kInterface));
+    memcpy(g_image + DB_SIDEBAR_NAME_CHECK, Dash::kSidebarName, sizeof(Dash::kSidebarName));
+    memcpy(g_image + DB_SIDEBAR_NAME, Dash::kSidebarText, sizeof(Dash::kSidebarText));
+    memcpy(g_image + DB_SIDEBAR_STORE_CHECK, Dash::kSidebarStore, sizeof(Dash::kSidebarStore));
+    memcpy(g_image + DB_MENU_ACTIVE_CHECK, Dash::kMenuActive, sizeof(Dash::kMenuActive));
+    memcpy(g_image + DB_IN_GAME_CHECK, Dash::kInGame, sizeof(Dash::kInGame));
     g_image[DB_GAME + DB_G_INTERFACE] = 1;
+    g_image[DB_IN_GAME] = 1;
     g_image[0x858D00] = 0xC3; // what is called between the two: nothing here
     unsigned char before[] = {
         0x53, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x20, // push rbx; push rdi; push r14; sub rsp,20h
@@ -818,6 +824,173 @@ void Alerts()
           Place(L"Bus Stop Poor") < 0 && explains(L"Bus Stop Bad", L"WARNING: at least 25%") &&
           explains(L"Small Distribution", L"CRITICAL: at least 30%"));
     limits = original;
+    CloseIt();
+}
+
+void AlertMuting()
+{
+    Empty();
+    const char* savedBaseDir = g_plugin.baseDir;
+    g_plugin.baseDir = g_laneHost.baseDir;
+    const long long savedLoad = g_now.loadState;
+    g_now.loadState = LOAD + 55;
+    strcpy_s(g_now.folder, sizeof(g_now.folder), "MuteA");
+    // Arm the camera so an accidental JumpTo on mute click would actually fire.
+    float* camPos = (float*)(g_image + DB_CAMERA + DB_C_POSITION);
+    float* camFront = (float*)(g_image + DB_CAMERA + DB_C_FRONT);
+    camPos[0] = 100.0f; camPos[1] = 200.0f; camPos[2] = 100.0f;
+    camFront[0] = 0.0f; camFront[1] = -0.6f; camFront[2] = 0.8f;
+
+    HeatRenderBuilding* crit = AddHeat("heating_crit", 4.0, 4.0);
+    HeatRenderBuilding* warn = AddHeat("heating_warn", 12.0, 4.0);
+    crit->loadState = warn->loadState = g_now.loadState;
+    At<float>((unsigned char*)crit->building, 0x3A0) = 50.0f;
+    At<float>((unsigned char*)warn->building, 0x3A0) = 150.0f;
+
+    auto findMute = [](int rowIndex) -> const Dash::Hit* {
+        for (int i = 0; i < Dash::g_hitCount; ++i)
+            if (Dash::g_hits[i].kind == Dash::HIT_MUTE && Dash::g_hits[i].value == rowIndex) return &Dash::g_hits[i];
+        return NULL;
+    };
+
+    OpenIt();
+    Turn(DASHBOARD_TAB_ALERTS);
+    const bool initial = Count() == 2 && Shown(L"1 critical, 1 warnings") &&
+        Place(L"Heating Crit") == 0 && Place(L"Heating Warn") == 1;
+
+    // Hover and click mute on row 0 (Heating Crit) without jumping camera.
+    const Dash::Hit* mute0 = findMute(0);
+    bool muteTipOk = false;
+    int camBefore = g_cameraCalls;
+    if (mute0)
+    {
+        PointAt(mute0->x + mute0->width * 0.5f, mute0->y + mute0->height * 0.5f);
+        Frame();
+        muteTipOk = Told(L"Mute alerts for this building");
+        Press(mute0->x + mute0->width * 0.5f, mute0->y + mute0->height * 0.5f);
+        Away();
+        Frame();
+    }
+    const bool noJump = mute0 != NULL && g_cameraCalls == camBefore;
+    const bool hiddenAll = Count() == 1 && Place(L"Heating Crit") < 0 && Place(L"Heating Warn") == 0 &&
+        Shown(L"0 critical, 1 warnings, 1 muted");
+    const bool hiddenCrit = PressChip(1) && Count() == 0 && Shown(L"0 critical, 0 warnings, 1 muted");
+    const bool shownWarn = PressChip(2) && Count() == 1 && Place(L"Heating Warn") == 0;
+    const bool shownMuted = PressChip(3) && Count() == 1 && Place(L"Heating Crit") == 0 &&
+        Shown(L"1 muted") && Shown(L"[X]");
+    const Dash::Hit* unmute0 = findMute(0);
+    bool unmuteTipOk = false;
+    if (unmute0)
+    {
+        PointAt(unmute0->x + unmute0->width * 0.5f, unmute0->y + unmute0->height * 0.5f);
+        Frame();
+        unmuteTipOk = Told(L"Unmute alerts for this building");
+        Away();
+    }
+
+    // Verify per-save file on disk, isolation in MuteB, and reload in MuteA.
+    char mutePath[MAX_PATH];
+    sprintf_s(mutePath, "%s\\stats\\MuteA\\muted_alerts.txt", g_laneHost.baseDir);
+    char savedText[128] = {};
+    FILE* f = NULL;
+    if (!fopen_s(&f, mutePath, "rb") && f) { fread(savedText, 1, sizeof(savedText) - 1, f); fclose(f); }
+    const bool fileWritten = strcmp(savedText, "H0001\r\n") == 0;
+
+    g_now.loadState = LOAD + 56;
+    strcpy_s(g_now.folder, sizeof(g_now.folder), "MuteB");
+    crit->loadState = warn->loadState = g_now.loadState;
+    PressChip(0);
+    const bool isolatedB = Count() == 2 && Place(L"Heating Crit") >= 0 && Shown(L"1 critical, 1 warnings");
+
+    g_now.loadState = LOAD + 57;
+    strcpy_s(g_now.folder, sizeof(g_now.folder), "MuteA");
+    crit->loadState = warn->loadState = g_now.loadState;
+    Frame();
+    const bool reloadedA = Count() == 1 && Place(L"Heating Crit") < 0 && Shown(L"0 critical, 1 warnings, 1 muted");
+
+    // Mute second alert too, verify summary still shows with 0 active alerts.
+    const Dash::Hit* mute1 = findMute(0);
+    if (mute1) { Press(mute1->x + mute1->width * 0.5f, mute1->y + mute1->height * 0.5f); Away(); Frame(); }
+    const bool allMutedSummary = Count() == 0 && Shown(L"0 critical, 0 warnings, 2 muted");
+
+    // Unmute both from Muted tab; file is removed when last mute is cleared.
+    bool unmuted = PressChip(3) && Count() == 2 && Shown(L"2 muted");
+    for (int k = 0; k < 2 && unmuted; ++k)
+    {
+        const Dash::Hit* u = findMute(0);
+        if (!u) { unmuted = false; break; }
+        Press(u->x + u->width * 0.5f, u->y + u->height * 0.5f);
+        Away();
+        Frame();
+    }
+    const bool fileRemoved = GetFileAttributesA(mutePath) == INVALID_FILE_ATTRIBUTES;
+    const bool restored = unmuted && Count() == 0 && PressChip(0) && Count() == 2 && Shown(L"1 critical, 1 warnings");
+
+    // Verify shared republic lineage (Save As / autosave) shares mutes, unrelated saves stay isolated,
+    // and unmuting in one slot clears it for the other.
+    auto writeLineage = [](const char* slot, const char* target) {
+        char dir[MAX_PATH], path[MAX_PATH];
+        sprintf_s(dir, "%s\\stats", g_laneHost.baseDir);
+        CreateDirectoryA(dir, NULL);
+        sprintf_s(dir, "%s\\stats\\%s", g_laneHost.baseDir, slot);
+        CreateDirectoryA(dir, NULL);
+        sprintf_s(path, "%s\\factory_lineage.v1", dir);
+        FILE* lf = NULL;
+        if (!fopen_s(&lf, path, "wb") && lf)
+        {
+            fprintf(lf, "FACTLINE1\n%s\n", target);
+            fclose(lf);
+        }
+    };
+    writeLineage("save_a", "__factory_lineage_TEST0001");
+    writeLineage("save_b", "__factory_lineage_TEST0001");
+
+    g_now.loadState = LOAD + 58;
+    strcpy_s(g_now.folder, sizeof(g_now.folder), "save_a");
+    crit->loadState = warn->loadState = g_now.loadState;
+    Frame();
+    const Dash::Hit* muteLineage = findMute(0);
+    if (muteLineage) { Press(muteLineage->x + muteLineage->width * 0.5f, muteLineage->y + muteLineage->height * 0.5f); Away(); Frame(); }
+    char lineageMutePath[MAX_PATH], lineageText[128] = {};
+    sprintf_s(lineageMutePath, "%s\\stats\\__factory_lineage_TEST0001\\muted_alerts.txt", g_laneHost.baseDir);
+    FILE* lmf = NULL;
+    if (!fopen_s(&lmf, lineageMutePath, "rb") && lmf) { fread(lineageText, 1, sizeof(lineageText) - 1, lmf); fclose(lmf); }
+    const bool lineageWritten = strcmp(lineageText, "H0001\r\n") == 0;
+
+    g_now.loadState = LOAD + 59;
+    strcpy_s(g_now.folder, sizeof(g_now.folder), "save_b");
+    crit->loadState = warn->loadState = g_now.loadState;
+    Frame();
+    const bool sharedInB = Count() == 1 && Place(L"Heating Crit") < 0 && Shown(L"0 critical, 1 warnings, 1 muted");
+
+    g_now.loadState = LOAD + 60;
+    strcpy_s(g_now.folder, sizeof(g_now.folder), "save_c");
+    crit->loadState = warn->loadState = g_now.loadState;
+    Frame();
+    const bool isolatedInC = Count() == 2 && Place(L"Heating Crit") >= 0 && Shown(L"1 critical, 1 warnings");
+
+    g_now.loadState = LOAD + 61;
+    strcpy_s(g_now.folder, sizeof(g_now.folder), "save_b");
+    crit->loadState = warn->loadState = g_now.loadState;
+    bool unmutedInB = PressChip(3) && Count() == 1;
+    const Dash::Hit* unmuteB = unmutedInB ? findMute(0) : NULL;
+    if (unmuteB) { Press(unmuteB->x + unmuteB->width * 0.5f, unmuteB->y + unmuteB->height * 0.5f); Away(); Frame(); }
+    else unmutedInB = false;
+    const bool lineageCleared = unmutedInB && GetFileAttributesA(lineageMutePath) == INVALID_FILE_ATTRIBUTES;
+
+    g_now.loadState = LOAD + 62;
+    strcpy_s(g_now.folder, sizeof(g_now.folder), "save_a");
+    crit->loadState = warn->loadState = g_now.loadState;
+    const bool clearedInA = PressChip(0) && Count() == 2 && Place(L"Heating Crit") >= 0 && Shown(L"1 critical, 1 warnings");
+
+    Check("mute_click_does_not_jump_camera", initial && noJump && muteTipOk && unmuteTipOk);
+    Check("muting_hides_and_restores_alerts", hiddenAll && hiddenCrit && shownWarn && shownMuted && allMutedSummary && restored);
+    Check("mutes_persist_per_republic", fileWritten && isolatedB && reloadedA && fileRemoved);
+    Check("mutes_follow_republic_lineage", lineageWritten && sharedInB && isolatedInC && lineageCleared && clearedInA);
+
+    g_now.folder[0] = 0;
+    g_now.loadState = savedLoad;
+    g_plugin.baseDir = savedBaseDir;
     CloseIt();
 }
 
@@ -3175,6 +3348,61 @@ void TwoThreads()
     Away();
     CloseIt();
 }
+void SystemMenus()
+{
+    static char sysPanel[16] = "\0system";
+    static char otherPanel[16] = "\0build";
+    void** const sidebar = (void**)(g_image + DB_GAME + DB_G_SIDEBAR);
+    unsigned char* const menuActive = g_image + DB_MENU_ACTIVE;
+    unsigned char* const inGame = g_image + DB_IN_GAME;
+
+    // Non-system sidebar leaves an open dashboard alone.
+    OpenIt();
+    *sidebar = otherPanel;
+    Frame();
+    const bool otherStays = DashboardIsOpen();
+    *sidebar = NULL;
+
+    // Opening WRSR's System sidebar does not swallow clicks and closes on the next draw.
+    PointAt(Dash::g_x + 40.0f, Dash::g_y + 40.0f);
+    Frame();
+    *sidebar = sysPanel;
+    g_down[0] = true;
+    const bool clickPassedSidebar = Look() == 1;
+    g_down[0] = false;
+    Look();
+    Draw();
+    const bool closedBySidebar = !DashboardIsOpen() && g_textCount == 0;
+    *sidebar = NULL;
+    Frame();
+    const bool staysClosed = !DashboardIsOpen();
+
+    // Fullscreen Save/Load menu stops swallowing clicks and closes even if FrameEndHook skips menu frames.
+    OpenIt();
+    PointAt(Dash::g_x + 40.0f, Dash::g_y + 40.0f);
+    Frame();
+    *menuActive = 1;
+    g_down[0] = true;
+    const bool clickPassedMenu = Look() == 1;
+    g_down[0] = false;
+    Look();
+    *menuActive = 0;
+    Frame();
+    const bool closedAfterMenu = !DashboardIsOpen();
+
+    // Leaving the loaded game closes an open dashboard on draw.
+    OpenIt();
+    *inGame = 0;
+    Draw();
+    const bool closedByLeave = !DashboardIsOpen();
+    *inGame = 1;
+
+    Away();
+    CloseIt();
+    Check("system_menu_closes_dashboard_without_swallowing_clicks",
+          otherStays && clickPassedSidebar && closedBySidebar && staysClosed &&
+          clickPassedMenu && closedAfterMenu && closedByLeave);
+}
 } // namespace
 
 bool FakeTickets(void* building, DoJobTicketSnapshot* out) { return Ticketed(building, out); }
@@ -3262,6 +3490,7 @@ int main(int argc, char** argv)
     if (strcmp(g_language, "en") == 0)
     {
         Alerts();
+        AlertMuting();
         Trains();
         Tickets();
         Healthy();
@@ -3284,6 +3513,7 @@ int main(int argc, char** argv)
         RenderReadFaults();
         Faults();
         TwoThreads();
+        SystemMenus();
     }
     else Layouts();
     if (strcmp(g_language, "en") == 0) Check("nobody_waits_forever", true); // Look() says so when somebody does

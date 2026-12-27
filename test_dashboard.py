@@ -49,6 +49,12 @@ LIVE = "    const bool live = g_lastFrameMs && g_clock() - g_lastFrameMs <= DB_S
 
 # name -> (source, [(anchor, replacement)], claims that must go red)
 MUTATIONS = {
+    "mute_does_not_hide_alerts": (WINDOW, [("if (muted) { ++g_build->muted; return; }", "")],
+        ("muting_hides_and_restores_alerts",)),
+    "mute_click_jumps_camera": (WINDOW, [("ToggleMute(row->id);", "ToggleMute(row->id); JumpTo(hit->building, hit->loadState);")],
+        ("mute_click_does_not_jump_camera",)),
+    "mute_list_not_persisted": (WINDOW, [("    SaveMuted();", "")],
+        ("mutes_persist_per_republic",)),
     "jobs_have_no_jump": (WINDOW, [("JumpTo(FindDestination(hit->destination), hit->loadState);", "break;")],
         ("jobs_go_to_the_displayed_destination",)),
     "jobs_ignore_the_plot": (WINDOW, [("x == destination.x && z == destination.z &&", "")],

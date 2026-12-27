@@ -485,7 +485,38 @@ static bool M1CopyArchive(const char* source, const char* destination)
         DWORD error = GetLastError();
         if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return false;
     }
+    char sourceMuted[M1_PATH_CAPACITY], destinationMuted[M1_PATH_CAPACITY];
+    if (_snprintf_s(sourceMuted, sizeof(sourceMuted), _TRUNCATE,
+                    "%s\\muted_alerts.txt", sourceDirectory) < 0 ||
+        _snprintf_s(destinationMuted, sizeof(destinationMuted), _TRUNCATE,
+                    "%s\\muted_alerts.txt", destinationDirectory) < 0) return false;
+    if (!CopyFileA(sourceMuted, destinationMuted, TRUE))
+    {
+        DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return false;
+    }
     return true;
+}
+
+static void M1MigrateMutedAlerts(const char* source, const char* lineage)
+{
+    if (!source || !lineage || _stricmp(source, lineage) == 0) return;
+    char sourceDirectory[M1_PATH_CAPACITY], lineageDirectory[M1_PATH_CAPACITY];
+    char sourcePath[M1_PATH_CAPACITY], lineagePath[M1_PATH_CAPACITY];
+    if (!M1RawContextDirectory(source, sourceDirectory, sizeof(sourceDirectory), false) ||
+        !M1RawContextDirectory(lineage, lineageDirectory, sizeof(lineageDirectory), false) ||
+        _snprintf_s(sourcePath, sizeof(sourcePath), _TRUNCATE,
+                    "%s\\muted_alerts.txt", sourceDirectory) < 0 ||
+        _snprintf_s(lineagePath, sizeof(lineagePath), _TRUNCATE,
+                    "%s\\muted_alerts.txt", lineageDirectory) < 0)
+        return;
+    if (GetFileAttributesA(sourcePath) == INVALID_FILE_ATTRIBUTES) return;
+    if (GetFileAttributesA(lineagePath) == INVALID_FILE_ATTRIBUTES)
+    {
+        if (!MoveFileExA(sourcePath, lineagePath, 0) &&
+            CopyFileA(sourcePath, lineagePath, TRUE))
+            DeleteFileA(sourcePath);
+    }
 }
 
 static bool M1PromoteLineage(const char* source, char* lineage, size_t capacity, bool linkSource)
@@ -511,7 +542,15 @@ static bool M1PromoteLineage(const char* source, char* lineage, size_t capacity,
     }
     if (!created) return false;
     if (M1WriteLineageOwner(lineage) && M1CopyArchive(source, lineage) &&
-        (!linkSource || M1WriteLineage(source, lineage))) return true;
+        (!linkSource || M1WriteLineage(source, lineage)))
+    {
+        char sourceDirectory[M1_PATH_CAPACITY], sourceMuted[M1_PATH_CAPACITY];
+        if (M1RawContextDirectory(source, sourceDirectory, sizeof(sourceDirectory), false) &&
+            _snprintf_s(sourceMuted, sizeof(sourceMuted), _TRUNCATE,
+                        "%s\\muted_alerts.txt", sourceDirectory) >= 0)
+            DeleteFileA(sourceMuted);
+        return true;
+    }
     // Nothing points at the copy yet. Left behind, every retry would add another.
     HistoryPersistenceRemoveDirectory(path);
     return false;
@@ -524,14 +563,19 @@ static bool M1AssociateSave(const char* sourceFolder, const char* destinationFol
     if (!M1SafeComponent(sourceFolder) || !M1SafeComponent(destinationFolder)) return false;
     char lineage[SAVE_FOLDER_CAPACITY], previous[SAVE_FOLDER_CAPACITY] = {};
     if (!M1ResolveFolder(sourceFolder, lineage, sizeof(lineage), sourceState)) return false;
+    char slotCheck[SAVE_FOLDER_CAPACITY];
+    bool reused = HistoryPersistenceSlotAsOf("factory", sourceFolder, sourceState,
+                                             slotCheck, sizeof(slotCheck));
     if (!M1IsLineageFolder(lineage))
     {
         char promoted[SAVE_FOLDER_CAPACITY];
-        bool reused = HistoryPersistenceSlotAsOf("factory", sourceFolder, sourceState,
-                                                 promoted, sizeof(promoted));
         if (!M1PromoteLineage(lineage, promoted, sizeof(promoted), !reused)) return false;
         if (reused) HistoryPersistenceMoveSlot("factory", lineage, promoted);
         strcpy_s(lineage, sizeof(lineage), promoted);
+    }
+    else if (!reused)
+    {
+        M1MigrateMutedAlerts(sourceFolder, lineage);
     }
     if (!M1ResolveFolder(destinationFolder, previous, sizeof(previous))) previous[0] = 0;
     if (!M1WriteLineage(destinationFolder, lineage)) return false;

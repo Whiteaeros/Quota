@@ -466,14 +466,11 @@ static __declspec(noinline) bool ReadIdentity(void* buildingPointer, void* typeD
     sample->completion = *(float*)(building + g_config.completionOffset);
     int demolished = *(unsigned char*)(building + g_config.demolishedOffset) != 0;
     if (!_finite(x) || !_finite(z) || !_finite(sample->completion)) return false;
-    char serialized[STORAGE_DEFINITION_CAPACITY];
-    unsigned char* serializedSource = building + g_config.buildingDefinitionOffset;
+    // Anchor identity on typeDesc->name, matching mine_history.cpp: building+0x004
+    // (buildingDefinitionOffset) is a serialized string that can be empty or carry
+    // stale bytes from a previous slot occupant after an in-session save/reload.
     if (!ReadInlineName(typeDesc + g_config.typeDescNameOffset, sample->definition,
-                        sizeof(sample->definition)) ||
-        !StatsSampleRange(serializedSource, sizeof(serialized)) ||
-        (serializedSource[0] &&
-         (!ReadInlineName(serializedSource, serialized, sizeof(serialized)) ||
-          strcmp(sample->definition, serialized) != 0))) return false;
+                        sizeof(sample->definition))) return false;
     sample->serializationIndex = *(int*)(building + g_config.serializationIndexOffset);
     if (!Quantize(x, &sample->quantizedX) || !Quantize(z, &sample->quantizedZ)) return false;
     sample->signature = StorageSignature(sample->definition);

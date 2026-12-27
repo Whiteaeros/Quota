@@ -12,8 +12,8 @@ Adds a day-by-day history for individual buildings. Quota records daily building
 
 - **Per-building charts:** Click any supported building and scroll down (expand **Detailed charts** or **History** where shown). New saves show *Collecting...* until one full in-game day finishes.
 - **Exact readings & zoom:** Hover any graph line or sparkline for the exact date and value; use the date buttons (`This month`, `Last month`, `This year`, `Custom`, `All`) to zoom.
-- **Republic Dashboard (`F8`):** Press **F8** anytime (even with no windows open) to open or close the dashboard; press **Esc** or **X** to close, drag by the title bar to move it.
-- **Investigate fast:** Click any column header to sort (including **Town**), hover any row for details/stuck vehicles/empty targets, click a row to jump the camera straight to that building, and click **Jobs** (or **Tickets** on a DO panel) to inspect destination delivery stats — clicking any destination row in **Jobs** jumps the camera there too.
+- **Republic Dashboard (`F8`):** Press **F8** anytime (even with no windows open) to open or close the dashboard; press **Esc**, click **X**, or open WRSR's System/Save/Load menus to close it, and drag the title bar to move it.
+- **Investigate & mute fast:** Click any column header to sort (including **Town**), hover any row for details/stuck vehicles/empty targets, click a row to jump the camera straight to that building, tick **Mute** on any alert row to silence buildings you don't mind (saved per republic across Save As & autosaves; review or unmute anytime in the **Muted** tab), and click **Jobs** (or **Tickets** on a DO panel) to inspect destination delivery stats — clicking any destination row in **Jobs** jumps the camera there too.
 - **Customize live:** Open the **Settings** tab inside F8 to tweak alert thresholds, productivity floor, missing-worker %, or language (`AUTO` / `EN` / `RU` / `PL` / `DE` / `ZH_CN`) and hit **Save**.
 
 ---
@@ -62,7 +62,7 @@ Every feature and tooltip switch lives in `plugins/stats.ini` under `[features]`
 | 14 | **Train distribution offices** (52) | Trains out, carrying cargo, Full / Part / Empty splits, pooled yard wagons parked with cargo, empty targets |
 
 - **DO Destination Job Tickets (`do_job_tickets`):** Groups up to 48 recurring deliveries per Road & Train DO by `(Destination · Good)` across all pickup sources (trips, tonnes/trip, fill %, full vs. part loads, round-trip days, pickup source(s) on hover) with a `[Tickets]` button that opens the full list in the dashboard (clicking any destination row jumps the camera straight there).
-- **In-Game F8 Dashboard (`dashboard`):** Five tabs — **Alerts**, **Logistics**, **Production** (`1d / 7d / 30d` & Republic Totals), **Civic & waste**, and **Settings** (tune alert thresholds live and save to `stats.ini`). Uses player-renamed building titles, sorts by **Town**, hides unfinished/demolished buildings, and clicks any row to jump the camera.
+- **In-Game F8 Dashboard (`dashboard`):** Five tabs — **Alerts** (with per-building **Mute** checkbox + **Muted** filter tab saved per republic), **Logistics**, **Production** (`1d / 7d / 30d` & Republic Totals), **Civic & waste**, and **Settings** (tune alert thresholds live and save to `stats.ini`). Uses player-renamed building titles, sorts by **Town**, hides unfinished/demolished buildings, auto-closes on WRSR System/Save/Load menus, and clicks any row to jump the camera.
 - **5 Languages included (`plugins/lang/`):** English (`en`), Russian (`ru`), Polish (`pl`), German (`de`), and Simplified Chinese (`zh_cn`). Defaults to English; set `language = auto` in F8 Settings or `stats.ini` to match the game across all 20 supported WRSR languages. *(Simplified Chinese requires WRSR itself set to Chinese so the game loads its Chinese bitmap font.)*
 
 ---
@@ -71,10 +71,11 @@ Every feature and tooltip switch lives in `plugins/stats.ini` under `[features]`
 
 - **Game:** *Workers & Resources: Soviet Republic* 64-bit, **v1.2.0.9** (24 November 2026 build, `SOVIET64.exe` SHA-256 `3eb4649c01c6a4e01f86ace3bd8135d6359ec3774cf93e17ab69c0f1b65e6d28`). Quota verifies expected machine-code bytes at its hook sites before attaching and refuses to hook if they do not match.
 - **Loader (pick one):**
-  - **[Glorious Republic Mod Loader (GRML)](https://steamcommunity.com/sharedfiles/filedetails/?id=3846999477) / Republic Mod Loader (RML):** Subscribe to Quota on Steam Workshop, enable **Quota - Building Stats & Dashboard** (auto-discovered via `plugins/stats.rml.json`), and launch — no manual file copying needed. GRML automatically keeps your F8 Settings edits under `%LOCALAPPDATA%\GRML\configs\` across Workshop updates.
-  - **[TesmioLoader](https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177) v0.3.4+** (including **v0.4.6**, plugin API 3–4) by MaxLegend, installed separately:
-    1. Install TesmioLoader so `tesmiolauncher.exe` and its `plugins/` folder are in place (`SovietRepublic/plugins/` or `SovietRepublic/tesmioloader/plugins/` on v0.4.x; `SovietRepublic/tesmioloader/build/plugins/` on older v0.3.x — remove `resources.dll`, `deposits.dll`, and `depletion.dll` if on 0.3.x and you only want Quota).
-    2. Copy the entire `plugins/` contents from the release zip or Steam Workshop folder into your TesmioLoader `plugins/` folder:
+  - **[TesmioLoader](https://steamcommunity.com/sharedfiles/filedetails/?id=3773169177) v0.4.6+** (plugin API 3–4, by MaxLegend): **Automatic** — subscribes straight from Steam Workshop with no manual file copying (TesmioLoader `v0.4.6+` scans the Workshop folder automatically). Just launch through `tesmiolauncher.exe` with Steam running and press **F8**.
+  - **[Glorious Republic Mod Loader (GRML)](https://steamcommunity.com/sharedfiles/filedetails/?id=3846999477) / Republic Mod Loader (RML):** **Automatic** — subscribe to Quota on Steam Workshop, enable **Quota - Building Stats & Dashboard** (auto-discovered via `plugins/stats.rml.json`), and launch. GRML automatically keeps your F8 Settings edits under `%LOCALAPPDATA%\GRML\configs\` across Workshop updates.
+  - **Manual install (older TesmioLoader `v0.3.4–v0.4.5` or standalone GitHub release zip):**
+    1. Locate the `plugins/` folder next to `tesmiolauncher.exe` (`SovietRepublic/plugins/` or `SovietRepublic/tesmioloader/plugins/` on `v0.4.x`; `SovietRepublic/tesmioloader/build/plugins/` on `v0.3.x` — remove `resources.dll`, `deposits.dll`, and `depletion.dll` on `0.3.x` if you only want Quota).
+    2. Copy the `plugins/` contents into that `plugins/` folder:
        ```text
        plugins/stats.dll
        plugins/stats.ini

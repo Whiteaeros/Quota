@@ -506,6 +506,12 @@ static const char* const kKeys[STATS_TEXT_COUNT] = {
     "dash_abandoned",
     "dash_bus_fill",
     "dash_missing_workers",
+    "dash_filter_muted",
+    "dash_col_mute",
+    "dash_alert_count_muted",
+    "dash_muted_count",
+    "dash_mute_tip",
+    "dash_unmute_tip",
 };
 
 static const wchar_t* const kEnglish[STATS_TEXT_COUNT] = {
@@ -942,6 +948,12 @@ static const wchar_t* const kEnglish[STATS_TEXT_COUNT] = {
     L"Gave up %",
     L"Bus fill %",
     L"Missing workers %",
+    L"Muted",
+    L"Mute",
+    L"{0} critical, {1} warnings, {2} muted",
+    L"{0} muted",
+    L"Mute alerts for this building",
+    L"Unmute alerts for this building",
 };
 
 static char* Trim(char* text)

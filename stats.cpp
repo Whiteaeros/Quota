@@ -6,6 +6,7 @@
 // reporter owns logging and never dereferences a game pointer.
 
 #include "tsm_plugin.h"
+#include "history_persistence.h"
 #include "save_context_trace.h"
 #include "stats_render.h"
 #include "stats_features.h"
@@ -187,6 +188,7 @@ struct ProbeSnapshot
 {
     LONG64 observationTick;
     LONG64 activeLoadState;
+    char activeFolder[SAVE_FOLDER_CAPACITY];
     int year;
     int dayOfYear;
     int buildingCount;
@@ -1932,12 +1934,19 @@ static bool SettledContext(DashboardContext* out)
         if (before & 1) { YieldProcessor(); continue; }
         LONG64 active = slot->value.activeLoadState;
         int year = slot->value.year, day = slot->value.dayOfYear;
+        char folder[SAVE_FOLDER_CAPACITY];
+        memcpy(folder, slot->value.activeFolder, sizeof(folder));
         MemoryBarrier();
         if (before != InterlockedCompareExchange(&slot->sequence, 0, 0)) continue;
+        folder[sizeof(folder) - 1] = 0;
         if (!active || (InterlockedCompareExchange64(&g_confirmedLoadState, 0, 0) >> 1) != (active >> 1)) return false;
         out->loadState = active;
         out->year = year >= 0 && day >= 0 ? year : -1;
         out->day = day;
+        if (HistoryPersistenceSafeComponent(folder, HISTORY_PERSISTENCE_FOLDER_CAPACITY))
+            strcpy_s(out->folder, sizeof(out->folder), folder);
+        else
+            out->folder[0] = 0;
         return true;
     }
     return false;
@@ -2347,6 +2356,10 @@ static void ObserveBuildings(BYTE* game, LONG64 tick)
     StatsPerfFinish(PERF_M1, setup);
     snapshot->observationTick = tick;
     snapshot->activeLoadState = contextReady ? g_m1ActiveLoadState : 0;
+    if (contextReady && HistoryPersistenceSafeComponent(g_m1ActiveFolder, sizeof(snapshot->activeFolder)))
+        strcpy_s(snapshot->activeFolder, sizeof(snapshot->activeFolder), g_m1ActiveFolder);
+    else
+        snapshot->activeFolder[0] = 0;
 #if STATS_FEAT_ELECTRICITY_PROBE
     if (g_statsRuntimeFeatures.electricityProbe)
         StatsElectricityProbeBeginFrame(tick, snapshot->activeLoadState);
@@ -3759,7 +3772,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* host, TsmPlugi
     StatsRenderSetTravelUnits(ConfigFloat("servedflow", "p70_units_per_hour", 114.0f),
                               ConfigFloat("servedflow", "despawn_hours", 5.0f));
     info->name = "stats";
-    info->version = "0.9.4-beta";
+    info->version = "0.9.5-beta";
     LoadSettings();
 #if STATS_FEAT_ELECTRICITY_PROBE
     if (g_statsRuntimeFeatures.electricityProbe) StatsElectricityProbeInit(host);

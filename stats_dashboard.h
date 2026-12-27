@@ -41,6 +41,7 @@ struct DashboardContext
     long long loadState;
     int year; // -1 when the calendar could not be read
     int day;
+    char folder[128];
 };
 
 // Percentages are whole numbers, as written in [dashboard]. Fuel is the one pair

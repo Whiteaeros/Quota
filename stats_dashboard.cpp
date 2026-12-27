@@ -20,6 +20,7 @@
 #include "stats_dashboard.h"
 #include "do_job_tickets.h"
 #include "heat_history.h"
+#include "history_persistence.h"
 #include "mine_history.h"
 #include "panel_families.h"
 #include "station_history.h"
@@ -44,6 +45,14 @@
 #define DB_GAME             0xA1EF20 // the game object
 #define DB_G_INTERFACE      0xFFC    // byte: 0 while the interface is switched off, and the frame then ends early
 #define DB_INTERFACE_CHECK  0x3378B6 // the game asks it there
+#define DB_G_SIDEBAR        0xC6F0   // void*: open sidebar panel; panel+1 == "system" when System menu is open
+#define DB_SIDEBAR_NAME_CHECK 0x32C984 // lea r11, "system" (0x8BE7FC)
+#define DB_SIDEBAR_STORE_CHECK 0x32C9C8 // mov [r14+0xC6F0], rcx
+#define DB_SIDEBAR_NAME     0x8BE7FC // "system\0"
+#define DB_MENU_ACTIVE      0x9DDC75 // byte: non-zero when main/fullscreen Save/Load menu is active
+#define DB_MENU_ACTIVE_CHECK 0x11DB42 // cmp [rip+...], r14b
+#define DB_IN_GAME          0x9DEC98 // byte: zero when not in a loaded game
+#define DB_IN_GAME_CHECK    0x11D8C2 // cmp [rip+...], r14b
 #define DB_G_HOVER_TEXT     0xD640   // wchar_t[]: what is printed at the cursor (0x34AE93); emptied at 0x32C6E0
 #define DB_G_HOVER_BUILDING 0xF648   // what is drawn at the cursor (0x34B1F1); cleared at 0x33788D
 #define DB_HOVER_TEXT_CHECK 0x34AE93
@@ -71,7 +80,9 @@
 #define DB_DETAIL           560
 #define DB_FACTORY_DAYS     30
 #define DB_FACTORIES        STATS_RENDER_FACTORY_CAPACITY
-#define DB_HITS             112
+#define DB_HITS             256
+#define DB_MUTED            512
+#define DB_ID_CAPACITY      32
 #define DB_TIP_LINES        24
 #define DB_TIP_WIDTH        160
 #define DB_LINE             1024 // of the drill-down
@@ -94,6 +105,9 @@ volatile LONG g_state;       // 1 installed, 0 off, -1 refused or stood down
 bool g_inputHooked;          // clicks over the window are taken from the game
 bool g_hoverKnown;           // what the game draws at the cursor can be kept back
 bool g_interfaceKnown;       // whether the interface is switched off can be read
+bool g_systemMenuKnown;      // whether WRSR's System sidebar panel is open can be read
+bool g_menuActiveKnown;      // whether WRSR's fullscreen menu is active can be read
+bool g_inGameKnown;          // whether a game is currently loaded can be read
 bool g_cameraKnown;
 t_RefreshData g_refreshData;
 t_GetMouseSolid g_getMouseSolid;
@@ -112,7 +126,8 @@ int g_page;
 // a busy tab cannot crowd out the smaller groups. The two water plant types share a chip.
 struct Filter { StatsTextId label, type; };
 const Filter kFilters[DASHBOARD_TABS][8] = {
-    { { STATS_TEXT_DASH_FILTER_ALL }, { STATS_TEXT_DASH_FILTER_CRITICAL }, { STATS_TEXT_DASH_FILTER_WARNING } },
+    { { STATS_TEXT_DASH_FILTER_ALL }, { STATS_TEXT_DASH_FILTER_CRITICAL }, { STATS_TEXT_DASH_FILTER_WARNING },
+      { STATS_TEXT_DASH_FILTER_MUTED } },
     { { STATS_TEXT_DASH_FILTER_ALL }, { STATS_TEXT_DASH_FILTER_ROAD, STATS_TEXT_DASH_TYPE_OFFICE },
       { STATS_TEXT_DASH_FILTER_RAIL, STATS_TEXT_DASH_TYPE_RAIL_OFFICE }, { STATS_TEXT_DASH_FILTER_CO, STATS_TEXT_DASH_TYPE_CONSTRUCTION },
       { STATS_TEXT_DASH_FILTER_TECH, STATS_TEXT_DASH_TYPE_TECHNICAL } },
@@ -124,7 +139,7 @@ const Filter kFilters[DASHBOARD_TABS][8] = {
       { STATS_TEXT_DASH_FILTER_SHOPS, STATS_TEXT_DASH_TYPE_SHOP }, { STATS_TEXT_DASH_FILTER_SERVICES, STATS_TEXT_DASH_TYPE_SERVICE },
       { STATS_TEXT_DASH_FILTER_STATIONS, STATS_TEXT_DASH_TYPE_STATION } }
 };
-const int kFilterCount[DASHBOARD_TABS] = { 3, 5, 7, 5, 0 };
+const int kFilterCount[DASHBOARD_TABS] = { 4, 5, 7, 5, 0 };
 int g_filter[DASHBOARD_TABS];
 bool Civic(StatsTextId type) { return g_tab == DASHBOARD_TAB_CIVIC && kFilters[g_tab][g_filter[g_tab]].type == type; }
 bool Totals() { return kFilters[g_tab][g_filter[g_tab]].label == STATS_TEXT_DASH_FILTER_TOTALS; }
@@ -138,7 +153,7 @@ bool g_placed;
 bool g_drawn;                     // the four above are what is on the screen
 bool g_dragging;
 float g_dragX, g_dragY;
-enum HitKind { HIT_TITLE, HIT_CLOSE, HIT_TAB, HIT_FILTER, HIT_SORT, HIT_ROW, HIT_DETAIL_ROW, HIT_JOBS, HIT_BACK, HIT_PREVIOUS, HIT_NEXT, HIT_STEP, HIT_SAVE, HIT_RESET };
+enum HitKind { HIT_TITLE, HIT_CLOSE, HIT_TAB, HIT_FILTER, HIT_SORT, HIT_ROW, HIT_MUTE, HIT_DETAIL_ROW, HIT_JOBS, HIT_BACK, HIT_PREVIOUS, HIT_NEXT, HIT_STEP, HIT_SAVE, HIT_RESET };
 struct Destination { int x, z; char definition[LANE_DEFINITION_CAPACITY]; };
 struct Hit { float x, y, width, height; HitKind kind; int value; void* building; long long loadState; Destination destination; };
 Hit g_hits[DB_HITS]; // what was drawn last, which is what somebody clicked on
@@ -166,6 +181,7 @@ Asked g_asked;                    // for the next frame; `lost`: the window was 
 struct Button { bool held, ours; };
 Button g_buttons[DB_BUTTONS];
 bool g_escapeOurs;
+bool g_menuClosed;                // system/fullscreen menu opened since last draw: close on next frame
 bool g_inputTold;                 // in the log
 
 bool Readable(const void* pointer, size_t size) { return g_host && g_host->readablePtr(pointer, size) != 0; }
@@ -330,6 +346,7 @@ struct Trend
 struct Row
 {
     void* building;
+    char id[DB_ID_CAPACITY];
     int vehicleFamily; // positive only for road and rail distribution offices and technical services
     float weight; // worst first
     wchar_t name[128], town[128];
@@ -346,7 +363,7 @@ struct Table
 {
     long long loadState; // whose rows these are; 0 when there are none
     int tab, filter;
-    int count, critical;
+    int count, critical, muted;
     int dropped; // rows there was no place for
     void* focus; // last selection looked up in these rows
     const Row* selected;
@@ -363,6 +380,218 @@ ULONGLONG g_builtAt, g_retryAt;
 bool g_dirty = true;
 DashboardContext g_context; // of the rows, the hits, the focus and the drill-down; load state 0 while there is none
 bool g_settled;
+
+// Per-republic muted building IDs, saved under <baseDir>\stats\<lineage-or-folder>\muted_alerts.txt.
+char g_muted[DB_MUTED][DB_ID_CAPACITY];
+int g_mutedCount;
+
+bool ValidMuteId(const char* id)
+{
+    if (!id || !id[0]) return false;
+    size_t n = 0;
+    for (; id[n]; ++n)
+    {
+        const unsigned char c = (unsigned char)id[n];
+        if (n + 1 >= DB_ID_CAPACITY || c < 33 || c > 126) return false;
+    }
+    return n > 0;
+}
+
+int FindMuted(const char* id)
+{
+    if (!id || !id[0]) return -1;
+    for (int i = 0; i < g_mutedCount; ++i)
+        if (strcmp(g_muted[i], id) == 0) return i;
+    return -1;
+}
+
+bool IsMuted(const char* id) { return FindMuted(id) >= 0; }
+
+bool ResolveMuteFolder(char (&resolved)[HISTORY_PERSISTENCE_FOLDER_CAPACITY])
+{
+    resolved[0] = 0;
+    if (!g_host || !g_host->baseDir || !g_host->baseDir[0] ||
+        !HistoryPersistenceSafeComponent(g_context.folder, HISTORY_PERSISTENCE_FOLDER_CAPACITY))
+        return false;
+    char current[HISTORY_PERSISTENCE_FOLDER_CAPACITY];
+    strcpy_s(current, sizeof(current), g_context.folder);
+    char visited[8][HISTORY_PERSISTENCE_FOLDER_CAPACITY] = {};
+    for (int depth = 0; depth < 8; ++depth)
+    {
+        for (int prior = 0; prior < depth; ++prior)
+            if (_stricmp(visited[prior], current) == 0)
+            {
+                strcpy_s(resolved, sizeof(resolved), g_context.folder);
+                return true;
+            }
+        strcpy_s(visited[depth], sizeof(visited[depth]), current);
+        char path[MAX_PATH];
+        if (_snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\stats\\%s\\factory_lineage.v1",
+                        g_host->baseDir, current) < 0)
+        {
+            strcpy_s(resolved, sizeof(resolved), g_context.folder);
+            return true;
+        }
+        HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE)
+        {
+            const DWORD error = GetLastError();
+            strcpy_s(resolved, sizeof(resolved),
+                     (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+                     ? current : g_context.folder);
+            return true;
+        }
+        char content[HISTORY_PERSISTENCE_FOLDER_CAPACITY + 16] = {};
+        DWORD read = 0;
+        const bool ok = ReadFile(file, content, sizeof(content) - 1, &read, NULL) != 0;
+        CloseHandle(file);
+        static const char prefix[] = "FACTLINE1\n";
+        if (!ok || read <= sizeof(prefix) - 1 ||
+            memcmp(content, prefix, sizeof(prefix) - 1) != 0)
+        {
+            strcpy_s(resolved, sizeof(resolved), g_context.folder);
+            return true;
+        }
+        size_t length = read - (sizeof(prefix) - 1);
+        while (length && (content[sizeof(prefix) - 1 + length - 1] == '\r' ||
+                          content[sizeof(prefix) - 1 + length - 1] == '\n'))
+            --length;
+        if (!length || length >= sizeof(current))
+        {
+            strcpy_s(resolved, sizeof(resolved), g_context.folder);
+            return true;
+        }
+        char next[HISTORY_PERSISTENCE_FOLDER_CAPACITY];
+        memcpy(next, content + sizeof(prefix) - 1, length);
+        next[length] = 0;
+        if (!HistoryPersistenceSafeComponent(next, sizeof(next)))
+        {
+            strcpy_s(resolved, sizeof(resolved), g_context.folder);
+            return true;
+        }
+        strcpy_s(current, sizeof(current), next);
+    }
+    strcpy_s(resolved, sizeof(resolved), g_context.folder);
+    return true;
+}
+
+bool MuteFilePathForFolder(const char* folder, char (&out)[MAX_PATH], bool createDirs)
+{
+    if (!g_host || !g_host->baseDir || !g_host->baseDir[0] ||
+        !HistoryPersistenceSafeComponent(folder, HISTORY_PERSISTENCE_FOLDER_CAPACITY))
+        return false;
+    if (createDirs)
+    {
+        char dir[MAX_PATH];
+        if (_snprintf_s(dir, MAX_PATH, _TRUNCATE, "%s\\stats", g_host->baseDir) < 0) return false;
+        CreateDirectoryA(dir, NULL);
+        if (_snprintf_s(dir, MAX_PATH, _TRUNCATE, "%s\\stats\\%s", g_host->baseDir, folder) < 0) return false;
+        CreateDirectoryA(dir, NULL);
+    }
+    return _snprintf_s(out, MAX_PATH, _TRUNCATE, "%s\\stats\\%s\\muted_alerts.txt", g_host->baseDir, folder) >= 0;
+}
+
+void LoadMuted()
+{
+    g_mutedCount = 0;
+    char resolved[HISTORY_PERSISTENCE_FOLDER_CAPACITY];
+    if (!ResolveMuteFolder(resolved)) return;
+    char path[MAX_PATH];
+    FILE* file = NULL;
+    bool resolvedMissing = false;
+    if (MuteFilePathForFolder(resolved, path, false))
+    {
+        if (fopen_s(&file, path, "rb") || !file)
+        {
+            file = NULL;
+            resolvedMissing = GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES;
+        }
+    }
+    if (!file && resolvedMissing && _stricmp(resolved, g_context.folder) != 0 &&
+        MuteFilePathForFolder(g_context.folder, path, false))
+    {
+        if (fopen_s(&file, path, "rb")) file = NULL;
+    }
+    if (!file) return;
+    char line[256];
+    bool skipRest = false, firstLine = true;
+    while (fgets(line, sizeof(line), file))
+    {
+        const size_t len = strlen(line);
+        const bool hasNewline = len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r');
+        if (skipRest)
+        {
+            if (hasNewline) skipRest = false;
+            continue;
+        }
+        if (!hasNewline && !feof(file))
+        {
+            skipRest = true;
+            firstLine = false;
+            continue;
+        }
+        char* s = line;
+        if (firstLine && len >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
+            s += 3;
+        firstLine = false;
+        size_t end = strlen(s);
+        while (end > 0 && (s[end - 1] == '\r' || s[end - 1] == '\n' || s[end - 1] == ' ' || s[end - 1] == '\t'))
+            s[--end] = 0;
+        while (*s == ' ' || *s == '\t') ++s;
+        if (!ValidMuteId(s)) continue;
+        if (g_mutedCount < DB_MUTED && FindMuted(s) < 0)
+            strcpy_s(g_muted[g_mutedCount++], DB_ID_CAPACITY, s);
+    }
+    fclose(file);
+}
+
+void SaveMuted()
+{
+    char resolved[HISTORY_PERSISTENCE_FOLDER_CAPACITY];
+    if (!ResolveMuteFolder(resolved)) return;
+    char path[MAX_PATH];
+    if (!g_mutedCount)
+    {
+        if (MuteFilePathForFolder(resolved, path, false)) DeleteFileA(path);
+        if (_stricmp(resolved, g_context.folder) != 0 &&
+            MuteFilePathForFolder(g_context.folder, path, false))
+            DeleteFileA(path);
+        return;
+    }
+    if (!MuteFilePathForFolder(resolved, path, true)) return;
+    char temp[MAX_PATH];
+    if (_snprintf_s(temp, MAX_PATH, _TRUNCATE, "%s.%lu.tmp", path, GetCurrentProcessId()) < 0) return;
+    FILE* file = NULL;
+    if (fopen_s(&file, temp, "wb") || !file) return;
+    for (int i = 0; i < g_mutedCount; ++i) fprintf(file, "%s\r\n", g_muted[i]);
+    bool ok = !ferror(file);
+    if (fclose(file)) ok = false;
+    if (!ok || !MoveFileExA(temp, path, MOVEFILE_REPLACE_EXISTING))
+    {
+        DeleteFileA(temp);
+        return;
+    }
+    if (_stricmp(resolved, g_context.folder) != 0 &&
+        MuteFilePathForFolder(g_context.folder, path, false))
+        DeleteFileA(path);
+}
+
+void ToggleMute(const char* id)
+{
+    if (!ValidMuteId(id)) return;
+    const int index = FindMuted(id);
+    if (index >= 0)
+    {
+        if (index + 1 < g_mutedCount)
+            memmove(g_muted[index], g_muted[index + 1], (size_t)(g_mutedCount - index - 1) * DB_ID_CAPACITY);
+        --g_mutedCount;
+    }
+    else if (g_mutedCount < DB_MUTED)
+        strcpy_s(g_muted[g_mutedCount++], DB_ID_CAPACITY, id);
+    else return;
+    SaveMuted();
+}
 
 // One row in the making. Text goes into fixed buffers and is cut, never overrun.
 struct Number
@@ -612,6 +841,7 @@ Row* AddRow(const Building* of)
     Row* row = &g_build->rows[g_build->count++];
     memset(row, 0, sizeof(*row));
     row->building = of->building;
+    if (of->id) strncpy_s(row->id, sizeof(row->id), of->id, _TRUNCATE);
     row->type = of->type;
     row->trend = of->trend;
     // Several alerts can share one building and town lookup.
@@ -651,7 +881,17 @@ void Alert(const Building* of, bool critical, double weight, const wchar_t* prob
            const wchar_t* d = L"", const wchar_t* e = L"")
 {
     if (g_build->tab != DASHBOARD_TAB_ALERTS) return;
-    if (g_filter[g_tab] && g_filter[g_tab] != (critical ? 1 : 2)) return;
+    const bool muted = of->id && of->id[0] && IsMuted(of->id);
+    const int filter = g_filter[g_tab];
+    if (filter == 3)
+    {
+        if (!muted) return;
+    }
+    else
+    {
+        if (filter && filter != (critical ? 1 : 2)) return;
+        if (muted) { ++g_build->muted; return; }
+    }
     Row* row = AddRow(of);
     if (!row) return;
     if (critical) ++g_build->critical;
@@ -1682,7 +1922,8 @@ Built Build()
 // The republic they were of is gone, and its buildings with it: every address, and what was clicked on.
 void Forget()
 {
-    for (Table& table : g_tables) { table.count = 0; table.loadState = 0; }
+    for (Table& table : g_tables) { table.count = 0; table.critical = 0; table.muted = 0; table.loadState = 0; }
+    g_mutedCount = 0;
     g_detail = g_focus = NULL;
     g_focusPending = g_clicked = g_escape = false;
     g_wheel = 0.0f;
@@ -1698,9 +1939,14 @@ void Settle()
     DashboardContext now = {};
     g_settled = g_config.context(&now) && now.loadState != 0;
     if (!g_settled) now.loadState = 0;
+    if (!g_settled) now.folder[0] = 0;
+    else now.folder[sizeof(now.folder) - 1] = 0;
+    const bool loadChanged = now.loadState != g_context.loadState;
+    const bool folderChanged = strcmp(now.folder, g_context.folder) != 0;
     if (now.loadState != g_context.loadState) Forget();
-    if (now.year != g_context.year || now.day != g_context.day) g_dirty = true;
+    if (now.year != g_context.year || now.day != g_context.day || folderChanged) g_dirty = true;
     g_context = now;
+    if (g_settled && (loadChanged || folderChanged)) LoadMuted();
 }
 
 void Refresh()
@@ -1725,11 +1971,13 @@ void Refresh()
         {
             Forget();
             g_context.loadState = 0;
+            g_context.folder[0] = 0;
             g_settled = false;
         }
     }
     Table* shown = &g_tables[g_shown];
-    if (shown->loadState != g_context.loadState || shown->tab != g_tab || shown->filter != g_filter[g_tab]) { shown->count = 0; shown->loadState = 0; }
+    if (shown->loadState != g_context.loadState || shown->tab != g_tab || shown->filter != g_filter[g_tab])
+        { shown->count = 0; shown->critical = 0; shown->muted = 0; shown->loadState = 0; }
 }
 
 // Resolve the anchor of the displayed ticket only on a click. The snapshot may be
@@ -1857,7 +2105,7 @@ struct Column { StatsTextId title; float width; bool right, wide; }; // `wide`: 
 struct Layout { int count; Column columns[DB_COLUMNS]; };
 // The building's column comes first and gets what the others leave.
 const Layout kLayouts[DASHBOARD_TABS] = {
-    { 2, { { STATS_TEXT_DASH_COL_LEVEL, 92.0f, false, false }, { STATS_TEXT_DASH_COL_PROBLEM, 336.0f, false, false } } },
+    { 2, { { STATS_TEXT_DASH_COL_LEVEL, 92.0f, false, false }, { STATS_TEXT_DASH_COL_PROBLEM, 276.0f, false, false } } },
     { 6, { { STATS_TEXT_DASH_COL_TYPE, 84.0f, false, true }, { STATS_TEXT_DASH_COL_OUT, 68.0f, true, false },
            { STATS_TEXT_DASH_COL_LOADS, 68.0f, true, false }, { STATS_TEXT_DASH_COL_PARKED, 119.0f, true, false },
            { STATS_TEXT_DASH_COL_STOCKOUTS, 76.0f, true, false }, { STATS_TEXT_DASH_LINE_LOADS, 134.0f, true, true } } },
@@ -2502,6 +2750,20 @@ void Click(float x, float y)
         g_dirty = true;
         break;
     case HIT_ROW: if (!hit->building) break; g_focus = hit->building; g_focusPending = false; JumpTo(hit->building, hit->loadState); break;
+    case HIT_MUTE:
+    {
+        const Table* table = &g_tables[g_shown];
+        if (table->loadState == g_context.loadState && hit->value >= 0 && hit->value < table->count)
+        {
+            const Row* row = &table->rows[table->order[hit->value]];
+            if (row->building == hit->building && row->id[0])
+            {
+                ToggleMute(row->id);
+                g_dirty = true;
+            }
+        }
+        break;
+    }
     case HIT_DETAIL_ROW:
         if (g_config.clickToJump && g_cameraKnown && g_detail == hit->building)
             JumpTo(FindDestination(hit->destination), hit->loadState);
@@ -2623,7 +2885,7 @@ void DrawBanner(float x, float y, float room, const wchar_t** told)
 }
 
 // The rows of one page and the headings over them. Returns the row under the cursor.
-const Row* DrawRows(float x, float y, float room, int rows)
+const Row* DrawRows(float x, float y, float room, int rows, const wchar_t** muteTip = NULL)
 {
     const float u = g_surface.dpi;
     const Table* table = &g_tables[g_shown];
@@ -2649,11 +2911,12 @@ const Row* DrawRows(float x, float y, float room, int rows)
     const Layout* layout = &columns;
     const bool wide = room >= u * DB_WIDE;
     const bool jobs = g_drillDown && g_tab == DASHBOARD_TAB_LOGISTICS;
+    const bool muteCol = g_tab == DASHBOARD_TAB_ALERTS;
     // With room to spare the columns get a fifth more, and the building the rest.
     const bool towns = g_town && !Totals();
     const float grow = wide && !towns ? 1.2f : 1.0f, gap = u * (towns ? 5.0f : 8.0f);
     const float town = towns ? u * (wide ? 112 : 76) : 0;
-    float widths[DB_COLUMNS], name = room - (jobs ? u * 64.0f : 0.0f);
+    float widths[DB_COLUMNS], name = room - (jobs ? u * 64.0f : muteCol ? u * 60.0f : 0.0f);
     for (int i = 0; i < layout->count; ++i)
     {
         widths[i] = layout->columns[i].wide && !wide ? 0.0f : u * layout->columns[i].width * grow;
@@ -2681,6 +2944,8 @@ const Row* DrawRows(float x, float y, float room, int rows)
             left += town + gap;
         }
     }
+    if (muteCol)
+        Center(x + room - u * 56.0f, y, u * 56.0f, u * DB_HEAD_H, StatsText(STATS_TEXT_DASH_COL_MUTE));
     y += u * DB_HEAD_H;
     if (!table->count)
     {
@@ -2738,6 +3003,16 @@ const Row* DrawRows(float x, float y, float room, int rows)
                 Center(left, top, width, u * DB_ROW_H, row->cells[column], kInk[row->tones[column] & 3]);
             else Put(true, left, text, width, kInk[row->tones[column] & 3], row->cells[column], layout->columns[column].right ? 2 : 0);
             left += widths[column] + gap;
+        }
+        if (muteCol && row->id[0])
+        {
+            const bool isMuted = IsMuted(row->id);
+            const float button = x + room - u * 50.0f, bTop = top + u * 2.0f, bH = u * (DB_ROW_H - 4.0f);
+            const bool overMute = AddHit(button, bTop, u * 44.0f, bH, HIT_MUTE, at, row->building);
+            StatsDrawFill(button, bTop, u * 44.0f, bH, overMute ? kPaper : kTab);
+            Center(button, bTop, u * 44.0f, bH, isMuted ? L"[X]" : L"[ ]", isMuted ? DB_INK_CRITICAL : DB_INK);
+            if (overMute && muteTip)
+                *muteTip = StatsText(isMuted ? STATS_TEXT_DASH_UNMUTE_TIP : STATS_TEXT_DASH_MUTE_TIP);
         }
         wchar_t unused[8];
         if (jobs && g_drillDown(row->building, -1, unused, 8, NULL) >= 0)
@@ -2925,6 +3200,7 @@ void DrawWindow()
     const Row* hovered = NULL;
     const float list = y + u * (g_detail ? DB_ROW_H : DB_BANNER_H);
     const wchar_t* told = NULL;
+    const wchar_t* muteTip = NULL;
     bool hasTickets = false;
     if (g_detail && !DrawDetail(x, list, room, (std::min)(g_config.maxRows, rows + 2), &told, hasTickets))
     {
@@ -2933,7 +3209,7 @@ void DrawWindow()
     }
     if (!g_detail)
     {
-        hovered = DrawRows(x, list, room, rows);
+        hovered = DrawRows(x, list, room, rows, &muteTip);
         if (Civic(STATS_TEXT_DASH_TYPE_STAND) && table->loadState) DrawBanner(x, y, room, &told);
         else if (Totals())
         {
@@ -2941,6 +3217,19 @@ void DrawWindow()
             Put(true, x, y + u * 22, room, DB_INK_MUTED, StatsText(STATS_TEXT_DASH_RECORDED));
         }
         else if (hovered && hovered->summary[0]) Put(true, x, y + u * 3.0f, room, DB_INK, hovered->summary);
+        else if (g_tab == DASHBOARD_TAB_ALERTS && table->filter == 3 && table->loadState)
+        {
+            wchar_t text[96];
+            StatsFormat(text, 96, STATS_TEXT_DASH_MUTED_COUNT, Number(table->count, 0));
+            Put(true, x, y + u * 3.0f, room, DB_INK_MUTED, text);
+        }
+        else if (g_tab == DASHBOARD_TAB_ALERTS && table->muted > 0 && table->loadState)
+        {
+            wchar_t text[96];
+            StatsFormat(text, 96, STATS_TEXT_DASH_ALERT_COUNT_MUTED, Number(table->critical, 0),
+                        Number(table->count - table->critical, 0), Number(table->muted, 0));
+            Put(true, x, y + u * 3.0f, room, DB_INK_MUTED, text);
+        }
         else if (table->count)
         {
             wchar_t text[96];
@@ -2978,7 +3267,8 @@ void DrawWindow()
         Put(true, x, at + u * 2.5f, rest, DB_INK_MUTED, StatsText(STATS_TEXT_DASH_JUMP_HINT));
     if (!native) Frame(g_x, g_y, g_width, g_height, u * 1.5f, kBorder);
     g_drawn = true;
-    if (hovered) told = RowHint(hovered);
+    if (muteTip) { told = muteTip; hovered = NULL; }
+    else if (hovered) told = RowHint(hovered);
     if (told) DrawTip(told, hovered);
 }
 
@@ -3028,6 +3318,27 @@ void OutOfSight()
 
 bool InterfaceIsOn() { return !g_interfaceKnown || *(g_exeBase + DB_GAME + DB_G_INTERFACE) != 0; }
 
+__declspec(noinline) bool SidebarIsSystemRaw()
+{
+    unsigned char* panel = *(unsigned char**)(g_exeBase + DB_GAME + DB_G_SIDEBAR);
+    if (!panel || !StatsSampleRange(panel + 1, 7)) return false;
+    return memcmp(panel + 1, "system", 7) == 0;
+}
+
+__declspec(noinline) bool SidebarIsSystem()
+{
+    __try { return SidebarIsSystemRaw(); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+bool SystemMenuOpen()
+{
+    if (g_menuActiveKnown && *(g_exeBase + DB_MENU_ACTIVE) != 0) return true;
+    if (g_inGameKnown && *(g_exeBase + DB_IN_GAME) == 0) return true;
+    if (g_systemMenuKnown && SidebarIsSystem()) return true;
+    return false;
+}
+
 // Right after the game has read its devices and before anybody looks at them, on the thread that read them and
 // under the lock. It only notes what the next frame has to do. True the first time that it may take anything.
 __declspec(noinline) bool TakeInput(unsigned char* input)
@@ -3039,11 +3350,18 @@ __declspec(noinline) bool TakeInput(unsigned char* input)
     // switched off. The last of these the game says itself, before the first frame without. Of the others only
     // the time tells: that there was no frame since the last look means nothing.
     const bool live = g_lastFrameMs && g_clock() - g_lastFrameMs <= DB_SIGHT_MS && InterfaceIsOn();
+    const bool wasThere = g_sight.there || g_asked.toggle;
     if (!live) OutOfSight();
+    const bool menuOpen = SystemMenuOpen();
+    if (menuOpen)
+    {
+        if (wasThere) g_menuClosed = true;
+        OutOfSight();
+    }
     const bool first = live && !g_inputTold;
     if (first) g_inputTold = true;
     unsigned char* pressed = input + DB_I_PRESSED;
-    if (live && g_hotkeyCode && pressed[g_hotkeyCode] && HotkeyFree(input))
+    if (live && !menuOpen && g_hotkeyCode && pressed[g_hotkeyCode] && HotkeyFree(input))
     {
         pressed[g_hotkeyCode] = 0;
         g_asked.toggle = !g_asked.toggle;
@@ -3112,12 +3430,15 @@ bool TakeOver()
     const ULONGLONG now = g_clock();
     const DWORD thread = GetCurrentThreadId();
     Asked asked = {};
+    bool menuClosed = false;
     AcquireSRWLockExclusive(&g_handover);
     __try
     {
         if (g_lastFrameMs && now - g_lastFrameMs > DB_SIGHT_MS) OutOfSight(); // also when nobody looked meanwhile
         g_lastFrameMs = now;
         g_drawThread = thread;
+        menuClosed = g_menuClosed;
+        g_menuClosed = false;
         // Even closed, publish the frame heartbeat for the input thread. No
         // panel state, second handover, or drawing on an idle frame.
         if (!g_open && !g_asked.toggle && !g_sight.there)
@@ -3140,6 +3461,7 @@ bool TakeOver()
     g_clickX = asked.x;
     g_clickY = asked.y;
     g_wheel = asked.wheel;
+    if (menuClosed && g_open) Close();
     if (asked.toggle) Toggle();
     return true;
 }
@@ -3185,6 +3507,7 @@ void DrawPointer()
 
 __declspec(noinline) void DrawFrame()
 {
+    if (g_open && SystemMenuOpen()) Close();
     if (g_open) Settle();
     if (g_escape)
     {
@@ -3321,6 +3644,11 @@ const unsigned char kCameraMove[] = {
         0x25, 0xD9, 0x50, 0x00,
 };
 const unsigned char kInterface[] = { 0x41, 0x80, 0xBE, 0xFC, 0x0F, 0x00, 0x00, 0x00 };
+const unsigned char kSidebarName[] = { 0x4C, 0x8D, 0x1D, 0x71, 0x1E, 0x59, 0x00 };
+const unsigned char kSidebarText[] = { 0x73, 0x79, 0x73, 0x74, 0x65, 0x6D, 0x00 }; // "system"
+const unsigned char kSidebarStore[] = { 0x49, 0x89, 0x8E, 0xF0, 0xC6, 0x00, 0x00 };
+const unsigned char kMenuActive[] = { 0x44, 0x38, 0x35, 0x2C, 0x01, 0x8C, 0x00 };
+const unsigned char kInGame[] = { 0x44, 0x38, 0x35, 0xCF, 0x13, 0x8C, 0x00 };
 const unsigned char kHoverText[] = { 0x66, 0x41, 0x83, 0xBC, 0x46, 0x40, 0xD6, 0x00, 0x00, 0x00 };
 const unsigned char kHoverBuilding[] = { 0x49, 0x83, 0xBE, 0x48, 0xF6, 0x00, 0x00, 0x00 };
 
@@ -3429,7 +3757,7 @@ void DashboardInit(const TsmHost* host, unsigned char* exeBase, const DashboardC
     if (g_config.maxRows > 40) g_config.maxRows = 40;
     if (g_config.defaultTab < 0 || g_config.defaultTab >= DASHBOARD_TABS) g_config.defaultTab = 0;
     if (g_config.hotkey < 1 || g_config.hotkey > 254) g_config.hotkey = VK_F8;
-    g_inputHooked = g_hoverKnown = g_interfaceKnown = g_cameraKnown = false;
+    g_inputHooked = g_hoverKnown = g_interfaceKnown = g_systemMenuKnown = g_menuActiveKnown = g_inGameKnown = g_cameraKnown = false;
     g_hotkeyCode = KeyCode(g_config.hotkey);
     PrepareSettings();
     Close();
@@ -3442,7 +3770,7 @@ void DashboardInit(const TsmHost* host, unsigned char* exeBase, const DashboardC
     g_mouse = {};
     g_asked = {};
     memset(g_buttons, 0, sizeof(g_buttons));
-    g_escapeOurs = g_inputTold = false;
+    g_escapeOurs = g_menuClosed = g_inputTold = false;
     ReleaseSRWLockExclusive(&g_handover);
     memset(&g_context, 0, sizeof(g_context));
     for (int tab = 0; tab < DASHBOARD_TABS; ++tab) { g_filter[tab] = 0; g_sortColumn[tab] = -1; g_sortUp[tab] = false; }
@@ -3464,13 +3792,22 @@ bool DashboardInstall(void)
     }
     g_hoverKnown = MATCHES(DB_HOVER_TEXT_CHECK, kHoverText) && MATCHES(DB_HOVER_BUILDING_CHECK, kHoverBuilding);
     g_interfaceKnown = MATCHES(DB_INTERFACE_CHECK, kInterface);
+    g_systemMenuKnown = MATCHES(DB_SIDEBAR_NAME_CHECK, kSidebarName) &&
+                        MATCHES(DB_SIDEBAR_NAME, kSidebarText) &&
+                        MATCHES(DB_SIDEBAR_STORE_CHECK, kSidebarStore) &&
+                        Dash::Readable(Dash::g_exeBase + DB_GAME + DB_G_SIDEBAR, sizeof(void*));
+    g_menuActiveKnown = MATCHES(DB_MENU_ACTIVE_CHECK, kMenuActive) &&
+                        Dash::Readable(Dash::g_exeBase + DB_MENU_ACTIVE, 1);
+    g_inGameKnown = MATCHES(DB_IN_GAME_CHECK, kInGame) &&
+                    Dash::Readable(Dash::g_exeBase + DB_IN_GAME, 1);
     g_cameraKnown = CameraIsKnown();
     g_inputHooked = InstallInput();
     InterlockedExchange(&g_state, 1);
     Dash::g_host->log("stats DASHBOARD overlay installed at exe+0x%X hotkey_vk=0x%02X key_code=0x%02X max_rows=%d default_tab=%d "
-                      "click_swallow=%d cursor_texts=%d click_to_jump=%d",
+                      "click_swallow=%d cursor_texts=%d click_to_jump=%d system_menu=%d",
                       DB_FRAME_ENDDRAW, g_config.hotkey, g_hotkeyCode, g_config.maxRows, g_config.defaultTab, g_inputHooked,
-                      g_hoverKnown, g_config.clickToJump && g_cameraKnown);
+                      g_hoverKnown, g_config.clickToJump && g_cameraKnown,
+                      g_systemMenuKnown && g_menuActiveKnown && g_inGameKnown);
     if (!g_inputHooked)
         Dash::g_host->log("stats DASHBOARD click swallow REFUSED - the window can be read, takes no clicks, and its key "
                           "walks through the tabs");

@@ -4070,6 +4070,37 @@ int main(int argc, char** argv)
         FoldedSlots();
         SmallTown();
         PendingSlots();
+        {
+            static Warehouse staleHouse;
+            static Stop staleStop;
+            staleHouse.Init(&g_warehouseType, 91, 140.0f, 50.0f);
+            staleStop.Init(&g_stopType, 92, 150.0f);
+            staleStop.SetQueue(3);
+            strcpy_s((char*)staleHouse.building.bytes + 0x4, 64, "stale_previous_building");
+            strcpy_s((char*)staleStop.building.bytes + 0x4, 64, "stale_previous_station");
+            void* houses[1] = { &staleHouse.building };
+            void* stops[1] = { &staleStop.building };
+            const char* epoch = "20261226T000000000Z-00000099-00000001-1";
+            StorageLane::Init();
+            Open<StorageLane>(991, "StaleSlotName", epoch, 700, houses, 1);
+            PlayDays<StorageLane>(991, "StaleSlotName", epoch, 700, 701, houses, 1);
+            StorageDayHealth storageHealth = {};
+            StorageHistoryGetDayHealth(&storageHealth);
+            memset(&g_view, 0, sizeof(g_view));
+            const bool storageOk = StorageLane::Copy(&staleHouse.building, &g_view) &&
+                                   strcmp(g_view.definition, "warehouse") == 0 &&
+                                   storageHealth.invalidSamples == 0;
+            StationLane::Init();
+            Open<StationLane>(992, "StaleSlotName", epoch, 700, stops, 1);
+            PlayDays<StationLane>(992, "StaleSlotName", epoch, 700, 701, stops, 1);
+            StorageDayHealth stationHealth = {};
+            StationHistoryGetDayHealth(&stationHealth);
+            memset(&g_view, 0, sizeof(g_view));
+            const bool stationOk = StationLane::Copy(&staleStop.building, &g_view) &&
+                                   strcmp(g_view.definition, "bus_stop") == 0 &&
+                                   stationHealth.invalidSamples == 0;
+            Check("stale_serialized_name_accepted_for_station_and_storage", storageOk && stationOk);
+        }
     }
     if (Selected(argc, argv, "replaced"))
     {
